@@ -1,7 +1,7 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
-#include <cstddef>
 #include <cstdint>
 
 #include "chuds/ids.hpp"
@@ -152,32 +152,21 @@ using AllMessages = TypeList<BodyState, front_aux::Telemetry, back_aux::Telemetr
 namespace detail {
 
 [[nodiscard]] constexpr bool in_node_block(std::uint8_t subaddress) {
-    for (const auto node : kNodes) {
-        if ((subaddress & 0xF0) == node) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(
+        kNodes, [subaddress](std::uint8_t node) { return (subaddress & 0xF0) == node; });
 }
 
-// no two structs share an id
+// no two structs share an id: once sorted, any duplicate ids sit next to each other
 template <class... Ts>
-[[nodiscard]] consteval bool ids_unique(TypeList<Ts...>) {
-    constexpr std::array<std::uint16_t, sizeof...(Ts)> ids{Ts::kId.raw()...};
-
-    for (std::size_t i = 0; i < ids.size(); ++i) {
-        for (std::size_t j = i + 1; j < ids.size(); ++j) {
-            if (ids[i] == ids[j]) {
-                return false;
-            }
-        }
-    }
-    return true;
+[[nodiscard]] consteval bool ids_unique(TypeList<Ts...> /*unused*/) {
+    std::array<std::uint16_t, sizeof...(Ts)> ids{Ts::kId.raw()...};
+    std::ranges::sort(ids);
+    return std::ranges::adjacent_find(ids) == ids.end();
 }
 
 // each Telemetry and Status id sits in a registered node's block
 template <class... Ts>
-[[nodiscard]] consteval bool ids_in_node_blocks(TypeList<Ts...>) {
+[[nodiscard]] consteval bool ids_in_node_blocks(TypeList<Ts...> /*unused*/) {
     return (((Ts::kId.cls() != Band::Telemetry && Ts::kId.cls() != Band::Status) ||
              in_node_block(Ts::kId.subaddress())) &&
             ...);
