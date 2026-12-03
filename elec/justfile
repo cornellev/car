@@ -31,3 +31,17 @@ flash target: configure
 # ensure installed toolchain versions are as expected
 doctor:
     @cmake -P elec/setup/doctor.cmake
+
+# build and run the igvc host tests, unix only
+[unix]
+test-igvc:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+    for test in elec/src/igvc/tests/*_test.cpp; do
+        name=$(basename "$test" .cpp)
+        c++ -std=c++20 -Wall -Wextra -Werror "$test" -o "$out/$name"
+        "$out/$name"
+    done
+    cd elec/src/igvc/host && python3 -B -m unittest test_igvc_protocol
