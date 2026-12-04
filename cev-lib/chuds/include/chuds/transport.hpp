@@ -32,7 +32,7 @@ enum class RxError : std::uint8_t {
     ForeignFrame,
     // the frame arrived but did not decode, reported by decode and chuds::Bus::recv
     NonStandardId,
-    UnknownClass,
+    UnknownBand,
     BadLength,
     UnknownType,
     BodyOverrun,
@@ -53,7 +53,7 @@ using RxResult = std::expected<CanFrame, RxError>;
         case RxError::Empty:
         case RxError::ForeignFrame:
         case RxError::NonStandardId:
-        case RxError::UnknownClass:
+        case RxError::UnknownBand:
         case RxError::BadLength:
         case RxError::UnknownType:
         case RxError::BodyOverrun: return false;

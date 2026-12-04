@@ -131,7 +131,7 @@ Things the code doesn't say:
 - When `recv()` has no message, `rx.error()` says why. `Empty` just means nothing is waiting.
   `chuds::is_fault()` is true only for real problems such as bus-off.
 - `catalog_body<T>(m)` reads a catalog body only when `m` is on that body's `kId` and its length
-  is the padded size of `T`, so there is no need to match the class and subaddress first.
+  is the padded size of `T`, so there is no need to match the band and subaddress first.
   `body_as<T>` does the same check.
 - On the VCU, `bus.open("can0")` connects the transport and `bus.wait(timeout)` blocks until a
   frame arrives. Boards have neither: a board that takes commands polls the chip each loop pass.
@@ -154,7 +154,7 @@ The headers are in `include/chuds/`.
 | `message.hpp`             | `Message`, `encode`/`decode`, `make_message<T>`, `body_as<T>` |
 | `transport.hpp`           | the `Transport` concept, errors, `is_fault()`, `BusStatus`    |
 | `frame.hpp`               | `CanFrame` and the bus settings                               |
-| `ids.hpp`                 | `CanId`: class and subaddress                                 |
+| `ids.hpp`                 | `CanId`: band and subaddress                                  |
 | `mcp_transport.hpp`       | `Mcp251863Transport`, RP2040 only                             |
 | `socketcan_transport.hpp` | `SocketCanTransport`, Linux only                              |
 

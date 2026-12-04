@@ -255,9 +255,9 @@ class MasterShm {
             ++ignored_rx_;
             if (ignored_rx_ <= 5)
                 std::fprintf(stderr,
-                             "CAN ignored: class=%u node=0x%02x body_bytes=%u "
+                             "CAN ignored: band=%u node=0x%02x body_bytes=%u "
                              "(unsupported message or catalog size mismatch)\n",
-                             static_cast<unsigned>(m.cls), m.subaddress, m.body_len);
+                             static_cast<unsigned>(m.band), m.subaddress, m.body_len);
             return;
         }
         if (log_rx_) {

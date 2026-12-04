@@ -167,7 +167,7 @@ template <class... Ts>
 // each Telemetry and Status id sits in a registered node's block
 template <class... Ts>
 [[nodiscard]] consteval bool ids_in_node_blocks(TypeList<Ts...> /*unused*/) {
-    return (((Ts::kId.cls() != Band::Telemetry && Ts::kId.cls() != Band::Status) ||
+    return (((Ts::kId.band() != Band::Telemetry && Ts::kId.band() != Band::Status) ||
              in_node_block(Ts::kId.subaddress())) &&
             ...);
 }

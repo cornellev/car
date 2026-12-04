@@ -42,14 +42,14 @@ TEST_CASE("format_message prints a status blink command with its target node") {
 
 TEST_CASE("format_message falls back to the header for a message outside the catalog") {
     const Message m{
-        .cls        = Band::Command,
+        .band       = Band::Command,
         .subaddress = 0x42,
         .body       = {0x01, 0x02},
         .body_len   = 2,
     };
     std::array<char, 96> line{};
     format_message(m, line);
-    CHECK(std::string_view(line.data()) == "class 1 subaddress 0x42, 2 body bytes");
+    CHECK(std::string_view(line.data()) == "band 1 subaddress 0x42, 2 body bytes");
 }
 
 TEST_CASE("format_message truncates to the buffer and reports the full length") {
@@ -69,10 +69,10 @@ TEST_CASE("format_message prints a stop with its severity, sender and reason") {
 }
 
 TEST_CASE("format_message prints a body state id with the wrong length as a plain header") {
-    const Message m{.cls = Band::Command, .subaddress = 0x08, .body_len = 2};
+    const Message m{.band = Band::Command, .subaddress = 0x08, .body_len = 2};
     std::array<char, 96> line{};
     format_message(m, line);
-    CHECK(std::string_view(line.data()) == "class 1 subaddress 0x08, 2 body bytes");
+    CHECK(std::string_view(line.data()) == "band 1 subaddress 0x08, 2 body bytes");
 }
 
 TEST_CASE("format_message prints both aux boards' telemetry") {
@@ -89,10 +89,10 @@ TEST_CASE("format_message prints both aux boards' telemetry") {
 }
 
 TEST_CASE("format_message does not print a telemetry frame on 0x08 as a body state") {
-    const Message m{.cls = Band::Telemetry, .subaddress = 0x08, .body_len = 1};
+    const Message m{.band = Band::Telemetry, .subaddress = 0x08, .body_len = 1};
     std::array<char, 96> line{};
     format_message(m, line);
-    CHECK(std::string_view(line.data()) == "class 2 subaddress 0x08, 1 body bytes");
+    CHECK(std::string_view(line.data()) == "band 2 subaddress 0x08, 1 body bytes");
 }
 
 TEST_CASE("telemetry timestamps survive CAN-FD encode and decode") {

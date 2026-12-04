@@ -32,7 +32,7 @@ struct Loopback {
     }
 };
 
-// a transport that hands back one reserved-class frame
+// a transport that hands back one reserved-band frame
 struct BadFrame {
     TxResult send(const CanFrame& /*f*/) { return {}; }
     RxResult recv() {
@@ -70,8 +70,8 @@ struct Scripted {
     [[nodiscard]] RxResult recv() const { return rx; }
 };
 
-// a body whose id names a reserved class
-struct ReservedClassBody {
+// a body whose id names a reserved band
+struct ReservedBandBody {
     static constexpr CanId kId{static_cast<Band>(4), 0x08};
     std::uint8_t bits{};
 };
@@ -101,7 +101,7 @@ static_assert(!CanReportStatus<Bus<Loopback>>);
 TEST_CASE("a bus sends and receives a message without the caller touching a frame") {
     Bus<Loopback> bus;
     const Message m{
-        .cls        = Band::Command,
+        .band       = Band::Command,
         .subaddress = 0x40,
         .body       = {0x01, 0x1E},
         .body_len   = 2,
@@ -111,7 +111,7 @@ TEST_CASE("a bus sends and receives a message without the caller touching a fram
 
     const auto r = bus.recv();
     REQUIRE(r.has_value());
-    CHECK(r->cls == Band::Command);
+    CHECK(r->band == Band::Command);
     CHECK(r->subaddress == 0x40);
     REQUIRE(r->body_view().size() == 2);
     CHECK(r->body_view()[1] == 0x1E);
@@ -136,7 +136,7 @@ TEST_CASE("a quiet bus reports Empty") {
 
 TEST_CASE("a frame that does not decode reports why") {
     Bus<BadFrame> bus;
-    CHECK(bus.recv() == std::unexpected(RxError::UnknownClass));
+    CHECK(bus.recv() == std::unexpected(RxError::UnknownBand));
 }
 
 TEST_CASE("a message that cannot be encoded is an Error") {
@@ -167,7 +167,7 @@ TEST_CASE("a bus passes every receive error through") {
     }
 }
 
-TEST_CASE("a struct send with an invalid class never reaches the transport") {
+TEST_CASE("a struct send with an invalid band never reaches the transport") {
     int sends{};
     Bus<Scripted> bus{
         Scripted{
@@ -176,7 +176,7 @@ TEST_CASE("a struct send with an invalid class never reaches the transport") {
             .sends = &sends,
         },
     };
-    CHECK(bus.send(ReservedClassBody{}) == std::unexpected(TxError::Error));
+    CHECK(bus.send(ReservedBandBody{}) == std::unexpected(TxError::Error));
     CHECK(sends == 0);
 }
 

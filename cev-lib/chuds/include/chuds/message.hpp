@@ -31,9 +31,9 @@ enum class StopReason : std::uint8_t {
 // body_len is the frame length, which CAN-FD pads to a valid size
 inline constexpr std::size_t kMaxBody = kMaxFdPayload;
 
-// a decoded CHUDS message: the id fields (class + subaddress) and the typed body
+// a decoded CHUDS message: the id fields (band + subaddress) and the typed body
 struct Message {
-    Band cls{Band::Telemetry};
+    Band band{Band::Telemetry};
     std::uint8_t subaddress{};
     std::array<std::uint8_t, kMaxBody> body{};
     std::uint8_t body_len{};
@@ -100,19 +100,19 @@ constexpr void check_wire_body() {
 // build a message whose body is a trivially-copyable struct
 // the struct's bytes are the wire body, little-endian
 // the message goes out on the id the struct owns
-// returns nullopt if the class is invalid
+// returns nullopt if the band is invalid
 template <class T>
 [[nodiscard]] constexpr std::optional<Message> make_message(const T& value) {
     // ensure the struct can be sent over wire
     detail::check_wire_body<T>();
 
-    if (!is_valid(T::kId.cls())) {
+    if (!is_valid(T::kId.band())) {
         return std::nullopt;
     }
 
     const auto bytes = std::bit_cast<std::array<std::uint8_t, sizeof(T)>>(value);
 
-    Message m{.cls = T::kId.cls(), .subaddress = T::kId.subaddress()};
+    Message m{.band = T::kId.band(), .subaddress = T::kId.subaddress()};
     std::copy_n(bytes.begin(), bytes.size(), m.body.begin());
     m.body_len = round_up_fd_length(static_cast<std::uint8_t>(sizeof(T)));
 
@@ -126,7 +126,7 @@ template <class T>
     // ensure the struct can be sent over wire
     detail::check_wire_body<T>();
 
-    if (CanId(m.cls, m.subaddress) != T::kId ||
+    if (CanId(m.band, m.subaddress) != T::kId ||
         m.body_len != round_up_fd_length(static_cast<std::uint8_t>(sizeof(T)))) {
         return std::nullopt;
     }
@@ -145,13 +145,13 @@ template <class B>
 }
 
 // make a STOP message
-// transmits an emergency class with a subaddress as the severity (0 is the most severe)
+// transmits in the Emergency band with a subaddress as the severity (0 is the most severe)
 // body contains [sender][reason]
 // never fails, so a stop can always be sent
 // only the VCU (pi/jetson) sends STOP, since each CAN id must have exactly one transmitter
 [[nodiscard]] constexpr Message make_stop(std::uint8_t severity, std::uint8_t sender,
                                           StopReason reason) {
-    Message m{.cls = Band::Emergency, .subaddress = severity};
+    Message m{.band = Band::Emergency, .subaddress = severity};
     m.body[0]  = sender;
     m.body[1]  = std::to_underlying(reason);
     m.body_len = round_up_fd_length(2);
@@ -170,7 +170,7 @@ struct StopView {
 // every Emergency frame is a STOP whatever its length, so a malformed one still stops the car
 // a field the body is too short to hold reads as 0
 [[nodiscard]] constexpr std::optional<StopView> read_stop(const Message& m) {
-    if (m.cls != Band::Emergency) {
+    if (m.band != Band::Emergency) {
         return std::nullopt;
     }
 
@@ -187,14 +187,14 @@ struct StopView {
     return s;
 }
 
-// id = class + subaddress, payload = body
+// id = band + subaddress, payload = body
 [[nodiscard]] constexpr std::optional<CanFrame> encode(const Message& m) {
-    if (!is_valid(m.cls) || m.body_len > kMaxBody) {
+    if (!is_valid(m.band) || m.body_len > kMaxBody) {
         return std::nullopt;
     }
 
     CanFrame f{};
-    f.id = CanId(m.cls, m.subaddress);
+    f.id = CanId(m.band, m.subaddress);
 
     std::copy_n(m.body.begin(), m.body_len, f.data.begin());
 
@@ -204,14 +204,14 @@ struct StopView {
     return f;
 }
 
-// fails only with NonStandardId, UnknownClass, or BadLength
+// fails only with NonStandardId, UnknownBand, or BadLength
 [[nodiscard]] constexpr std::expected<Message, RxError> decode(const CanFrame& f) {
     if (!f.id.is_standard()) {
         return std::unexpected(RxError::NonStandardId);
     }
 
-    if (!is_valid(f.id.cls())) {
-        return std::unexpected(RxError::UnknownClass);
+    if (!is_valid(f.id.band())) {
+        return std::unexpected(RxError::UnknownBand);
     }
 
     if (!is_valid_fd_len(f.len)) {
@@ -219,7 +219,7 @@ struct StopView {
     }
 
     Message m{
-        .cls        = f.id.cls(),
+        .band       = f.id.band(),
         .subaddress = f.id.subaddress(),
     };
 

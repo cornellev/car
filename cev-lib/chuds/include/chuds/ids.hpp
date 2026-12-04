@@ -6,8 +6,8 @@
 
 namespace chuds {
 
-// top 3 bits of the id select the message class, low 8 bits are the subaddress
-// classes are dense and ordered by priority, so the lower id wins arbitration
+// top 3 bits of the id select the band, low 8 bits are the subaddress
+// bands are dense and ordered by priority, so the lower id wins arbitration
 enum class Band : std::uint8_t {
     Emergency = 0,
     Command   = 1,
@@ -16,32 +16,32 @@ enum class Band : std::uint8_t {
 };
 
 // an 11-bit standard CAN identifier, 0x000-0x7FF
-// exposes only its class, subaddress, and arbitration order
+// exposes only its band, subaddress, and arbitration order
 class CanId {
-    // class is bits 8-10, subaddress is bits 0-7
-    static constexpr int kClassShift               = 8;
-    static constexpr std::uint16_t kClassMask      = 0x0700;
+    // band is bits 8-10, subaddress is bits 0-7
+    static constexpr int kBandShift                = 8;
+    static constexpr std::uint16_t kBandMask       = 0x0700;
     static constexpr std::uint16_t kSubaddressMask = 0x00FF;
     static constexpr std::uint16_t kStandardMax    = 0x07FF;
-    static_assert((kClassMask | kSubaddressMask) == kStandardMax);
+    static_assert((kBandMask | kSubaddressMask) == kStandardMax);
 
    public:
     CanId() = default;
 
-    // pack a class and subaddress into an id
-    constexpr CanId(Band cls, std::uint8_t subaddress) {
-        const int class_bits = std::to_underlying(cls) << kClassShift;
+    // pack a band and subaddress into an id
+    constexpr CanId(Band band, std::uint8_t subaddress) {
+        const int band_bits = std::to_underlying(band) << kBandShift;
 
-        raw_ = static_cast<std::uint16_t>(class_bits | subaddress);
+        raw_ = static_cast<std::uint16_t>(band_bits | subaddress);
     }
 
     // wrap a raw 11-bit value taken off the wire, for transports only
     [[nodiscard]] static constexpr CanId from_raw(std::uint16_t bits) { return CanId(bits); }
 
-    [[nodiscard]] constexpr Band cls() const {
+    [[nodiscard]] constexpr Band band() const {
         // apply the mask first, then shift down to the low bits
-        // the bits may name a reserved class, which callers reject with is_valid
-        return static_cast<Band>((raw_ & kClassMask) >> kClassShift);
+        // the bits may name a reserved band, which callers reject with is_valid
+        return static_cast<Band>((raw_ & kBandMask) >> kBandShift);
     }
 
     [[nodiscard]] constexpr std::uint8_t subaddress() const {
@@ -68,10 +68,10 @@ class CanId {
 // largest valid 11-bit standard identifier
 inline constexpr CanId kMaxStandardId = CanId::from_raw(0x7FF);
 
-// the last id of a class range
-[[nodiscard]] constexpr CanId class_max(Band cls) { return {cls, 0xFF}; }
+// the last id of a band's range
+[[nodiscard]] constexpr CanId band_max(Band band) { return {band, 0xFF}; }
 
-// a class value is defined only over the dense range Emergency..Status
-[[nodiscard]] constexpr bool is_valid(Band cls) { return cls <= Band::Status; }
+// a band value is defined only over the dense range Emergency..Status
+[[nodiscard]] constexpr bool is_valid(Band band) { return band <= Band::Status; }
 
 }  // namespace chuds

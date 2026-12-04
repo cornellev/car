@@ -103,7 +103,7 @@ int main() {
             }
             const chuds::Message& m = *rx;
             rx_log.log(m);
-            if (m.cls == chuds::Band::Emergency) {
+            if (m.band == chuds::Band::Emergency) {
                 stopped               = true;
                 const bool headlights = body.headlights();
                 body                  = chuds::BodyState{};

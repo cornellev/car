@@ -119,8 +119,8 @@ struct NineBytes {
 };
 static_assert(sizeof(NineBytes) == 9);
 
-// a body whose id names a reserved class
-struct ReservedClassBody {
+// a body whose id names a reserved band
+struct ReservedBandBody {
     static constexpr CanId kId{static_cast<Band>(4), 0x10};
     std::uint16_t rpm;
 };
@@ -129,7 +129,7 @@ struct ReservedClassBody {
 // encode and decode run at compile time (constexpr)
 namespace {
 constexpr Message kSample{
-    .cls        = Band::Command,
+    .band       = Band::Command,
     .subaddress = 0x40,
     .body       = {0x01, 0x1E},
     .body_len   = 2,
@@ -155,7 +155,7 @@ TEST_CASE("encode lays out the id, then the body with no header") {
 
 TEST_CASE("decode round-trips encode") {
     const Message m{
-        .cls        = Band::Telemetry,
+        .band       = Band::Telemetry,
         .subaddress = 0x10,
         .body       = {0xAB},
         .body_len   = 1,
@@ -164,7 +164,7 @@ TEST_CASE("decode round-trips encode") {
     REQUIRE(f.has_value());
     const auto out = decode(*f);
     REQUIRE(out.has_value());
-    CHECK(out->cls == Band::Telemetry);
+    CHECK(out->band == Band::Telemetry);
     CHECK(out->subaddress == 0x10);
     REQUIRE(out->body_len == 1);
     CHECK(out->body[0] == 0xAB);
@@ -188,7 +188,7 @@ TEST_CASE("decode keeps the whole frame, CAN-FD padding included") {
 
 TEST_CASE("encode rounds a non-DLC length up to a valid CAN-FD size") {
     // 9 body bytes -> not a valid DLC, rounds to 12
-    const Message m{.cls = Band::Telemetry, .subaddress = 0x01, .body_len = 9};
+    const Message m{.band = Band::Telemetry, .subaddress = 0x01, .body_len = 9};
     const auto f = encode(m);
     REQUIRE(f.has_value());
     CHECK(f->len == 12);
@@ -215,29 +215,29 @@ TEST_CASE("make_stop is a severity stop carrying sender and reason") {
 }
 
 TEST_CASE("read_stop accepts an emergency frame of any length") {
-    const Message empty{.cls = Band::Emergency, .subaddress = 1};
+    const Message empty{.band = Band::Emergency, .subaddress = 1};
     const auto e = read_stop(empty);
     REQUIRE(e.has_value());
     CHECK(e->severity == 1);
     CHECK(e->sender == 0);
     CHECK(e->reason == StopReason::Unknown);
 
-    const Message sender_only{.cls = Band::Emergency, .body = {0x12, 0x03}, .body_len = 1};
+    const Message sender_only{.band = Band::Emergency, .body = {0x12, 0x03}, .body_len = 1};
     const auto s = read_stop(sender_only);
     REQUIRE(s.has_value());
     CHECK(s->sender == 0x12);
     CHECK(s->reason == StopReason::Unknown);  // byte 1 is past body_len
 
-    const Message too_long{.cls = Band::Emergency, .body = {0x12, 0x03}, .body_len = 12};
+    const Message too_long{.band = Band::Emergency, .body = {0x12, 0x03}, .body_len = 12};
     const auto l = read_stop(too_long);
     REQUIRE(l.has_value());
     CHECK(l->sender == 0x12);
     CHECK(l->reason == StopReason::NodeFault);
 }
 
-TEST_CASE("read_stop needs the emergency class") {
-    const Message wrong_class{.cls = Band::Telemetry, .body_len = 2};
-    CHECK_FALSE(read_stop(wrong_class).has_value());
+TEST_CASE("read_stop needs the emergency band") {
+    const Message wrong_band{.band = Band::Telemetry, .body_len = 2};
+    CHECK_FALSE(read_stop(wrong_band).has_value());
 }
 
 TEST_CASE("read_stop rejects a message that is not a STOP") {
@@ -248,7 +248,7 @@ TEST_CASE("read_stop rejects a message that is not a STOP") {
 
 TEST_CASE("an empty body encodes to a zero-length frame") {
     const Message m{
-        .cls        = Band::Command,
+        .band       = Band::Command,
         .subaddress = 0x40,
     };
     const auto f = encode(m);
@@ -262,17 +262,17 @@ TEST_CASE("an over-long body is rejected on encode") {
     CHECK_FALSE(encode(m).has_value());
 }
 
-TEST_CASE("make_message rejects an id with an invalid class") {
-    CHECK_FALSE(make_message(ReservedClassBody{1}).has_value());
+TEST_CASE("make_message rejects an id with an invalid band") {
+    CHECK_FALSE(make_message(ReservedBandBody{1}).has_value());
 }
 
-TEST_CASE("encode rejects an invalid class") {
-    const Message bad_class{.cls = static_cast<Band>(4)};
-    CHECK_FALSE(encode(bad_class).has_value());
+TEST_CASE("encode rejects an invalid band") {
+    const Message bad_band{.band = static_cast<Band>(4)};
+    CHECK_FALSE(encode(bad_band).has_value());
 }
 
 TEST_CASE("a full 64-byte body fills a 64-byte frame and comes back whole") {
-    Message m{.cls = Band::Telemetry, .subaddress = 0x10};
+    Message m{.band = Band::Telemetry, .subaddress = 0x10};
     m.body.fill(0x5A);
     m.body_len   = kMaxBody;
     const auto f = encode(m);
@@ -300,16 +300,16 @@ TEST_CASE("CAN-FD lengths round up at each size boundary") {
 
 TEST_CASE("decode rejects an id outside the 11-bit standard range") {
     CanFrame f{};
-    f.id  = CanId::from_raw(0x800);  // would otherwise alias to Emergency/STOP via the class mask
+    f.id  = CanId::from_raw(0x800);  // would otherwise alias to Emergency/STOP via the band mask
     f.len = 2;
     CHECK(decode(f) == std::unexpected(RxError::NonStandardId));
 }
 
-TEST_CASE("decode rejects a reserved class") {
+TEST_CASE("decode rejects a reserved band") {
     CanFrame f{};
     f.id  = CanId::from_raw(0x400);
     f.len = 2;
-    CHECK(decode(f) == std::unexpected(RxError::UnknownClass));
+    CHECK(decode(f) == std::unexpected(RxError::UnknownBand));
 }
 
 TEST_CASE("decode rejects a len that is not a CAN-FD size") {
@@ -346,13 +346,13 @@ TEST_CASE("a struct body round-trips through make_message and body_as") {
 }
 
 TEST_CASE("body_as rejects a size mismatch") {
-    const Message m{.cls = Band::Telemetry, .subaddress = 0x10, .body = {0xAB}, .body_len = 1};
+    const Message m{.band = Band::Telemetry, .subaddress = 0x10, .body = {0xAB}, .body_len = 1};
     CHECK_FALSE(body_as<WheelSpeed>(m).has_value());  // body is 1 byte, wants 2
 }
 
 TEST_CASE("body_as rejects a body larger than the struct") {
     const Message m{
-        .cls        = Band::Telemetry,
+        .band       = Band::Telemetry,
         .subaddress = 0x10,
         .body       = {0x01, 0x02, 0x03},
         .body_len   = 3,
@@ -362,7 +362,7 @@ TEST_CASE("body_as rejects a body larger than the struct") {
 
 TEST_CASE("body_as rejects the right length on another id") {
     const Message m{
-        .cls        = Band::Telemetry,
+        .band       = Band::Telemetry,
         .subaddress = 0x20,
         .body       = {0x01, 0x02},
         .body_len   = 2,

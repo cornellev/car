@@ -40,8 +40,8 @@ inline int format_message(const Message& m, std::span<char> out) {
                              b->current, b->power, b->energy, b->ts);
     }
     // not in the catalog, or its frame length does not match
-    return std::snprintf(out.data(), out.size(), "class %d subaddress 0x%02x, %d body bytes",
-                         std::to_underlying(m.cls), m.subaddress, m.body_len);
+    return std::snprintf(out.data(), out.size(), "band %d subaddress 0x%02x, %d body bytes",
+                         std::to_underlying(m.band), m.subaddress, m.body_len);
 }
 
 // print one line for m to stdout
