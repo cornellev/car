@@ -10,14 +10,16 @@ wire format. That is fast and simple, but it means not every struct is safe to s
 in `message.hpp` checks them.
 
 1. Opt-in marker: the struct declares `static constexpr bool is_chuds_wire_body = true;`.
-2. Trivially copyable and standard-layout.
+2. Trivially copyable and standard-layout: a plain struct of data members, with no virtual
+   functions, no custom copy or destructor, and every member at the same access level.
 3. `sizeof(T) <= 62` (fits the CAN-FD payload after the 2-byte header).
-4. No padding and no pointer members. Padding bytes are indeterminate and would leak onto the bus.
+4. No padding and no pointer members. Padding is the unused bytes the compiler may insert between
+   fields to align them. Their values are undefined and would leak onto the bus.
    The check builds `T{}` at compile time, so the body must have a constexpr default constructor.
    A plain struct of numbers always has one. A user-written constructor that is not `constexpr`
    does not count.
 
-Plus two invariants every body must uphold, each backed by an assert:
+Two more rules hold for every body, each checked at compile time:
 
 - Fixed wire size. Each body carries `static_assert(sizeof(T) == <sum of field bytes>)`, so a
   change to a body's size fails to compile until the expected size is edited too.

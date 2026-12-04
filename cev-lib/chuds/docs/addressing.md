@@ -5,8 +5,9 @@ Status: draft, pending team ratification.
 ## Id layout
 
 Every CHUDS frame uses an 11-bit standard CAN id. The top 3 bits are the message class, and the
-low 8 bits are the subaddress. The lower id wins arbitration, so the class order is the priority
-order.
+low 8 bits are the subaddress. When two nodes start sending at once, CAN lets the frame with the
+lower id through and the other node waits (this is arbitration). So the class order is the
+priority order.
 
 | Class     | Value | Id range      | Subaddress means         |
 | --------- | ----- | ------------- | ------------------------ |
@@ -15,11 +16,12 @@ order.
 | Telemetry | `2`   | `0x200-0x2FF` | source node id           |
 | Reserved  | `3-7` | `0x300-0x7FF` | future classes           |
 
-- The transports reject extended 29-bit, remote, and classic CAN frames (`ForeignFrame`).
-- `decode` rejects reserved classes (`UnknownClass`), bad lengths, unknown types, and bodies that
-  overrun the frame.
-- The bus is CHUDS-only. There is no magic byte, so any 11-bit CAN-FD frame with a plausible
-  header decodes as CHUDS.
+- The transports reject frames that aren't 11-bit CAN-FD data frames: 29-bit ids, remote frames
+  (requests with no data), and classic CAN frames. These come back as `ForeignFrame`.
+- `decode` rejects reserved classes (`UnknownClass`), bad lengths, unknown types, and bodies longer
+  than the frame.
+- The bus carries only CHUDS. No marker byte says "this is CHUDS", so any 11-bit CAN-FD frame whose
+  first bytes look like a valid header decodes as CHUDS.
 
 ## Classes
 

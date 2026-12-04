@@ -5,7 +5,8 @@ This folder holds the firmware for the car's RP2040 boards.
 Each board has its own program in its own folder under `src/` (for example `template-project`).
 `src/common/` holds code shared by all boards.
 
-The Pico SDK is vendored at the repo root in `vendor/pico-sdk/` as a git submodule.
+The Pico SDK, Raspberry Pi's library for the RP2040, is included in the repo at
+`vendor/pico-sdk/` as a git submodule.
 
 ## Setup
 
@@ -20,7 +21,7 @@ uses these copies, so another `arm-none-eabi-gcc` on your computer can't break i
 - Make sure you have `winget` installed already. If not, install it
 - Cd to the `elec/` folder:
   ```powershell
-  cd C:\path\to\urban-concept\elec
+  cd C:\path\to\car\elec
   ```
 - Run the setup script:
   ```powershell
@@ -36,7 +37,7 @@ uses these copies, so another `arm-none-eabi-gcc` on your computer can't break i
 - Install [Homebrew](https://brew.sh) if you don't have it
 - cd to the `elec/` folder:
   ```sh
-  cd /path/to/urban-concept/elec
+  cd /path/to/car/elec
   ```
 - Run the setup script from the `elec/` folder:
   ```sh
@@ -52,13 +53,14 @@ On Debian 12 or newer, Ubuntu 24.04 or newer, or Arch, on an x86_64 or ARM64 com
 
 - cd to the `elec/` folder:
   ```sh
-  cd /path/to/urban-concept/elec
+  cd /path/to/car/elec
   ```
 - Run the setup script from the `elec/` folder:
   ```sh
   ./setup/setup-linux.sh
   ```
-  It installs CMake, Ninja, Just, Python, and g++ with `apt` or `pacman`, and fetches the pico-sdk
+  It installs CMake, Ninja, Python, and g++ with `apt` or `pacman`, and Just from `pacman` or the
+  just.systems install script, and fetches the pico-sdk
   submodules. It also adds a udev rule so `just flash` works without root.
 
 On other distros, install CMake 3.21 or newer, Ninja, Just 1.33.0 or newer, Python 3, g++, and
@@ -143,7 +145,8 @@ With several boards plugged in, pick one by serial number under `/dev/serial/by-
 ## Boards
 
 Each folder under `src/` is the firmware for one PCB. Every pin is in its `config.hpp`. What each
-node sends and drives is in [`cev-lib/chuds/README.md`](../cev-lib/chuds/README.md#nodes).
+node sends and drives is in
+[`cev-lib/chuds/README.md`](../cev-lib/chuds/README.md#messages-and-nodes).
 
 - `devboard`: SPI_2_CANFD dev boards, a USB serial to CAN bridge (see below). Status LEDs on GPIO12
   and GPIO17.
@@ -170,19 +173,32 @@ RPi_CAN's power and Pi wiring are in
 
 ### Known board faults
 
+A bodge wire is a wire soldered on by hand to fix a board.
+
 - **FAux_V1.1:** 3.3 V comes only from USB, so on 48 V alone the RP2040 is off. Keep USB plugged
-  in, or add a Schottky diode from +5 to VBUS.
+  in, or add a Schottky diode (one with a low voltage drop) from +5 to VBUS, USB's 5 V pin.
 - **BAux_V1.1:** the CAN chip's SPI pins are not wired, so CAN needs bodge wires. The lamp +12 pins
   sit on a separate `12V` net that reaches no supply. The wiper servo connector J9 carries +12 on
   pin 3, so feed a 5 V servo from its own supply and leave J9 pin 3 unconnected.
-- **Joulemeter_V1.4:** the CAN chip's 5 V supply never reaches the buck output, so CAN needs a
+- **Joulemeter_V1.4:** the CAN chip's 5 V supply isn't connected to the output of the board's
+  48 V to 5 V converter (its buck), so CAN needs a
   bodge wire from a `Buck_Out` pad (C27.1, C28.1, C29.1, or D6 pad 2) to C4 pad 1. The current
   scale in `config.hpp` is a placeholder until the shunt value is known.
 
+### front_aux CAN start-up
+
+If front_aux's CAN chip fails to start, the board retries every 5 seconds. It prints
+`can init failed` after each failed try and `can init ok` once it works, and keeps running its
+main loop in between. A chip that started but later hits bus errors (error-passive or bus-off, see
+[`cev-lib/chuds/README.md`](../cev-lib/chuds/README.md#troubleshooting)) doesn't count as a
+failed start, so it doesn't retry.
+
 ### devboard firmware
 
-The dev board firmware prints every CAN frame it receives on USB serial as a line in `cansend`
-syntax, such as `123##1AABB`, and sends every such line it reads onto the bus. It replies
+The dev board firmware prints every CAN frame it receives on USB serial as one line, and sends
+every such line it reads onto the bus. The lines use the syntax of the Linux `cansend` tool: in
+`123##1AABB`, `123` is the id in hex, `##` marks a CAN-FD frame, `1` is the flags digit (1 turns
+on the faster data rate), and `AABB` is the data in hex. It replies
 `bad line` to a line it can't parse and `can tx failed` when a send fails, and prints
 `can init failed` every second if the CAN chip didn't start.
 
@@ -235,8 +251,8 @@ For setup:
   same presets `just` uses, and each board has a `flash_<board>` target
 - chuds' tests, examples, and tools show errors on Windows, which has no host build. Its SocketCAN
   code shows errors on macOS and Windows, because it uses Linux-only headers.
-  `telem/shm` shows errors anywhere but the Pi, because it needs the Pi's pigpio library
-- Open the repo root (`urban-concept/`) in VS Code, not `elec/`
+  `telem/shm` shows errors on macOS and Windows, because it uses chuds' SocketCAN transport
+- Open the repo root (`car/`) in VS Code, not `elec/`
 - Install the recommended clangd and CMake Tools extensions when VS Code asks
 - If VS Code asks whether you trust the folder, click Trust
 - If it says clangd was not found on your PATH, click Install
@@ -262,9 +278,3 @@ vim.lsp.enable('clangd')
 ### Other editors
 
 Pass `--query-driver=**/arm-none-eabi-*,**/clang++` to clangd.
-
-Front aux retries failed CAN initialization five seconds after each failed
-attempt, printing `can init failed` again on failure and `can init ok` on recovery.
-The retry timer does not pause the main loop between attempts. A controller that
-initialized but reports error-passive or bus-off is not an initialization failure
-and does not trigger these retries.
