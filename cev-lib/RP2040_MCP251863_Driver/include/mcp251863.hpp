@@ -295,7 +295,7 @@ class MCP251863 {
     int waitForOpMode(ControllerMode target);
     int pollRegisterBit(uint16_t addr, uint8_t mask, bool wantSet);
     int updateByte(uint16_t addr, uint8_t field, uint8_t value);
-    int checkFifo(uint8_t fifoNum, bool wantTx) const;
+    [[nodiscard]] int checkFifo(uint8_t fifoNum, bool wantTx) const;
     int readFifoUserAddress(uint8_t fifoNum, size_t slotSize, uint16_t* messageAddr);
 
     int configureDevice(const InitConfig& config);
@@ -305,7 +305,7 @@ class MCP251863 {
                                uint8_t intFlags);
 
     // checks whether configuring fifoNum still fits the 2 KB message RAM.
-    int fifoRamFits(uint8_t fifoNum, bool isTx) const;
+    [[nodiscard]] int fifoRamFits(uint8_t fifoNum, bool isTx) const;
 
     // route one standard-ID filter to a FIFO and enable it
     int initFilter(uint8_t fltNum, uint8_t fifoNum, uint16_t canSID, uint16_t sidMask);
@@ -314,7 +314,7 @@ class MCP251863 {
     int disableFilter(uint8_t fltNum);
 
     // true if an RX FIFO other than exceptFifo already routes filter fltNum
-    bool filterInUse(uint8_t fltNum, uint8_t exceptFifo) const;
+    [[nodiscard]] bool filterInUse(uint8_t fltNum, uint8_t exceptFifo) const;
 
     // turn off the FIFO's filters if it is RX, then clear the FIFO's fifoInfo entry.
     int releaseFifo(uint8_t fifoNum);
@@ -346,7 +346,7 @@ class MCP251863 {
     int init(const InitConfig& config);
 
     // true while nINT is low: an RX frame is waiting or an RX overflow has occurred
-    bool interruptPending() const;
+    [[nodiscard]] bool interruptPending() const;
 
     // which RX FIFOs have a frame waiting (C1RXIF)
     // plus which RX FIFOs have overflowed (C1RXOVIF)

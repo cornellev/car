@@ -225,11 +225,11 @@ uint16_t mcp_crc16(const uint8_t* data, size_t len, uint16_t crc = 0xFFFF) {
 }
 
 int crc_length_field(uint16_t addr, size_t len, uint8_t* n) {
-    bool isRam = addr >= 0x400 && addr < 0xC00;
+    const bool isRam = addr >= 0x400 && addr < 0xC00;
     if (isRam && len % 4 != 0) {
         return 0;
     }
-    size_t count = isRam ? len / 4 : len;
+    const size_t count = isRam ? len / 4 : len;
     if (count > 255) {
         return 0;
     }
@@ -315,7 +315,8 @@ int MCP251863::writeAddrUnchecked(uint16_t startAddr, const uint8_t* data, size_
         csDeselect();
 
         return 1;
-    } else if (writeMode_ == WriteMode::WM_MCP_CRC) {
+    }
+    if (writeMode_ == WriteMode::WM_MCP_CRC) {
         message[0] = (std::to_underlying(Command::CMD_MCP_WRACR) << 4) | (startAddr >> 8);
 
         MCP_TRY(crc_length_field(startAddr, len, &message[2]));
@@ -331,9 +332,8 @@ int MCP251863::writeAddrUnchecked(uint16_t startAddr, const uint8_t* data, size_
         csDeselect();
 
         return 1;
-    } else {
-        return 0;
-    }  // WRITE_SAFE is unimplemented for now
+    }
+    return 0;  // WRITE_SAFE is unimplemented for now
 }
 
 int MCP251863::readAddr(uint16_t startAddr, uint8_t* dst, size_t len) {
@@ -353,14 +353,14 @@ int MCP251863::readAddr(uint16_t startAddr, uint8_t* dst, size_t len) {
         csDeselect();
 
         return 1;
-
-    } else if (readMode_ == ReadMode::RM_MCP_CRC) {
+    }
+    if (readMode_ == ReadMode::RM_MCP_CRC) {
         message[0] = (std::to_underlying(Command::CMD_MCP_RDACR) << 4) | (startAddr >> 8);
 
         MCP_TRY(crc_length_field(startAddr, len, &message[2]));
 
         uint8_t crcBytes[2];
-        uint16_t headerCrc = mcp_crc16(message, 3);
+        const uint16_t headerCrc = mcp_crc16(message, 3);
 
         for (int i = 0; i < 3; i++) {
             csSelect();
@@ -369,26 +369,24 @@ int MCP251863::readAddr(uint16_t startAddr, uint8_t* dst, size_t len) {
             spi_read_blocking(spi_, 0, crcBytes, 2);
             csDeselect();
 
-            uint16_t crc = mcp_crc16(dst, len, headerCrc);
+            const uint16_t crc = mcp_crc16(dst, len, headerCrc);
             if (crc == ((crcBytes[0] << 8) | crcBytes[1])) {
                 return 1;
             }
         }
         spiCrcErrors_++;
         return 0;
-
-    } else {
-        return 0;
     }
+    return 0;
 }
 
 bool MCP251863::crcCheckPassed() {
-    uint8_t buff      = 0;
-    uint16_t crc_addr = std::to_underlying(RegisterAddress::REG_MCP_CRC);
+    uint8_t buff            = 0;
+    const uint16_t crc_addr = std::to_underlying(RegisterAddress::REG_MCP_CRC);
     MCP_TRY(readAddr(crc_addr + 2, &buff, 1));
     if ((buff & 0b00000011) != 0) {  // FERRIF, CRCERRIF
         spiCrcErrors_++;
-        uint8_t zero = 0;
+        const uint8_t zero = 0;
         (void)writeAddrUnchecked(crc_addr + 2, &zero, 1);
         return false;
     }
@@ -396,8 +394,8 @@ bool MCP251863::crcCheckPassed() {
 }
 
 bool MCP251863::eccCheckPassed() {
-    uint8_t buff      = 0;
-    uint16_t ecc_addr = std::to_underlying(RegisterAddress::REG_MCP_ECCSTAT);
+    uint8_t buff            = 0;
+    const uint16_t ecc_addr = std::to_underlying(RegisterAddress::REG_MCP_ECCSTAT);
     MCP_TRY(readAddr(ecc_addr, &buff, 1));
     if ((buff & 0b00000100) != 0) {  // DEDIF
         eccDoubleErrors_++;
@@ -532,7 +530,7 @@ int MCP251863::configureDevice(const InitConfig& config) {
     MCP_TRY(writeReg(std::to_underlying(RegisterAddress::REG_MCP_C1TDC),
                      encode_tdc(config.enableTdc, config.tdcOffset)));
 
-    uint8_t eccon = 0x01;
+    const uint8_t eccon = 0x01;
     MCP_TRY(
         writeAddr(std::to_underlying(RegisterAddress::REG_MCP_ECCCON), &eccon, 1));  // enable ECC
 
@@ -797,7 +795,7 @@ int MCP251863::initFilter(uint8_t fltNum, uint8_t fifoNum, uint16_t canSID, uint
 int MCP251863::readFifoUserAddress(uint8_t fifoNum, size_t slotSize, uint16_t* messageAddr) {
     uint8_t buff[2] = {0};
     MCP_TRY(readAddr(fifo_ua_addr(fifoNum), buff, 2));
-    const uint16_t ua = static_cast<uint16_t>(buff[0] | (buff[1] << 8));
+    const auto ua = static_cast<uint16_t>(buff[0] | (buff[1] << 8));
     if ((ua & 0x3) != 0 || ua + slotSize > 0x800) {
         return 0;
     }
@@ -1002,8 +1000,8 @@ int MCP251863::setPinMode(IoPin pin, IoMode mode) {
     if (std::to_underlying(pin) > 1) {
         return 0;
     }
-    const uint8_t bit = static_cast<uint8_t>(1U << std::to_underlying(pin));
-    const auto clear  = static_cast<uint8_t>(~bit);
+    const auto bit   = static_cast<uint8_t>(1U << std::to_underlying(pin));
+    const auto clear = static_cast<uint8_t>(~bit);
 
     uint8_t buff[4] = {0};
     MCP_TRY(readAddr(std::to_underlying(RegisterAddress::REG_MCP_IOCON), buff, 4));

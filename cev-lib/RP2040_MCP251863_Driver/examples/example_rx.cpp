@@ -1,4 +1,5 @@
-#include <stdio.h>
+#include <cstdint>
+#include <cstdio>
 
 #include "hardware/spi.h"
 #include "mcp251863.hpp"
@@ -11,7 +12,9 @@ static constexpr uint CS_PIN   = 21;
 static constexpr uint STBY_PIN = 24;
 static constexpr uint INT_PIN  = 25;
 
-static void print_frame(const CanFdFrame& frame) {
+namespace {
+
+void print_frame(const CanFdFrame& frame) {
     printf(
         "id=0x%03X  len=%d  fdf=%d  brs=%d  ide=%d  esi=%d  filter=%d  data=", (unsigned)frame.id,
         frame.len, frame.fdf, frame.brs, frame.ide, frame.esi, frame.filter_hit);
@@ -20,6 +23,8 @@ static void print_frame(const CanFdFrame& frame) {
     }
     printf("\n");
 }
+
+}  // namespace
 
 int main() {
     stdio_init_all();
@@ -83,7 +88,8 @@ int main() {
                     if (!mcp.read_frame(fifo, &frame, &received)) {
                         printf("FIFO %u: read_frame failed.\n", fifo);
                         return 1;
-                    } else if (!received) {
+                    }
+                    if (!received) {
                         printf("FIFO %u: RX FIFO was empty.\n", fifo);
                         return 1;
                     }
