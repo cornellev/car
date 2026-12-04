@@ -34,8 +34,6 @@ enum class RxError : std::uint8_t {
     NonStandardId,
     UnknownBand,
     BadLength,
-    UnknownType,
-    BodyOverrun,
 };
 
 // success means queued, not yet on the wire
@@ -54,9 +52,7 @@ using RxResult = std::expected<CanFrame, RxError>;
         case RxError::ForeignFrame:
         case RxError::NonStandardId:
         case RxError::UnknownBand:
-        case RxError::BadLength:
-        case RxError::UnknownType:
-        case RxError::BodyOverrun: return false;
+        case RxError::BadLength: return false;
     }
     return true;
 }
