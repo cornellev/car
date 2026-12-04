@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 // Open-loop position: zero is the physical position at boot. One unit is one pulse.
+// There's no encoder and no travel limit: the host moves steering by relative step counts
+// and is responsible for keeping it inside the mechanical travel.
 class SteeringMotion {
 public:
     struct Step {
@@ -14,12 +17,17 @@ public:
         float end_speed_squared = 0.0f;
     };
 
-    SteeringMotion(int32_t half_range, float max_speed, float acceleration)
-        : half_range_(half_range), max_speed_(max_speed), acceleration_(acceleration) {}
+    SteeringMotion(float max_speed, float acceleration)
+        : max_speed_(max_speed), acceleration_(acceleration) {}
 
-    void set_target(float normalized_position) {
-        target_ = static_cast<int32_t>(std::lround(
-            std::clamp(normalized_position, -1.0f, 1.0f) * half_range_));
+    // absolute target, in pulses from the boot position
+    void set_target(int32_t target) { target_ = target; }
+
+    // moves the target by steps; positive turns right, negative left. saturates instead of overflowing
+    void move_by(int32_t steps) {
+        const int64_t target = static_cast<int64_t>(target_) + steps;
+        target_ = static_cast<int32_t>(std::clamp<int64_t>(
+            target, std::numeric_limits<int32_t>::min() + 1, std::numeric_limits<int32_t>::max() - 1));
     }
 
     Step next_step() const {
@@ -43,12 +51,6 @@ public:
                 end_squared = std::max(0.0f, speed_squared_ - 2.0f * acceleration_);
             }
         }
-        // Even a retarget while braking must leave enough distance to stop at the travel limit.
-        const int32_t limit_distance = half_range_ - position_ * direction;
-        if (limit_distance <= 0) {
-            return {};
-        }
-        end_squared = std::min(end_squared, 2.0f * acceleration_ * (limit_distance - 1));
         const float end_speed = std::sqrt(end_squared);
 
         // Boundary speeds determine the time for one step under constant acceleration.
@@ -66,17 +68,16 @@ public:
         speed_squared_ = step.end_speed_squared;
     }
 
+    // drops whatever is left of the move
     void stop() {
         speed_squared_ = 0.0f;
         target_ = position_;
     }
 
-    void zero() { position_ = 0; target_ = 0; speed_squared_ = 0.0f; }
-
     int32_t position() const { return position_; }
+    int32_t target() const { return target_; }
 
 private:
-    int32_t half_range_;
     float max_speed_;
     float acceleration_;
     int32_t position_ = 0;

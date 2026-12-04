@@ -17,10 +17,10 @@ struct DrivetrainMotor {
     bool inverted;  // swap F/R so a positive speed still drives the car forward, for a mirrored motor
 };
 
-// todo check on the car whether one motor is mounted mirrored and needs inverted = true
+// BLDC1 is mounted mirrored, so it ran backwards to the commanded speed: checked on the car
 constexpr std::array kDrivetrain{
-    DrivetrainMotor{.sv = 6, .bk = 7, .en = 8, .fr = 9, .inverted = false},     // BLDC0
-    DrivetrainMotor{.sv = 10, .bk = 11, .en = 12, .fr = 13, .inverted = false},  // BLDC1
+    DrivetrainMotor{.sv = 6, .bk = 7, .en = 8, .fr = 9, .inverted = false},    // BLDC0
+    DrivetrainMotor{.sv = 10, .bk = 11, .en = 12, .fr = 13, .inverted = true},  // BLDC1
 };
 
 // each input acts when it's pulled to the driver's signal GND, so when the GPIO is low
@@ -40,22 +40,7 @@ struct SteeringMotor {
 constexpr SteeringMotor kSteering{.pulse = 14, .dir = 15, .enable = 16};
 
 // ---- AS5600 steering encoder (STEER0_ENC) ----
-// I2C only programs it; the angle comes from its analog OUT, through a divider, on the ADC
-
-constexpr uint kEncoderSdaPin = 2;  // I2C1
-constexpr uint kEncoderSclPin = 3;  // I2C1
-constexpr uint kEncoderAdcPin = 26;  // ADC0
-
-// the output range in raw angle counts (0-4095, increasing clockwise), written at every boot.
-// OUT sweeps GND to VDD from kEncoderZpos to kEncoderMpos, so the whole steering travel and the
-// homing window in steering_homing.hpp must sit inside it, away from the ends.
-// todo measure on the igvc steering; these are merceves' walls (left 3006, right 1700-2100) with margin
-constexpr int kEncoderZpos = 2950;
-constexpr int kEncoderMpos = 2150;
-
-// ADC readings with OUT at GND and at VDD, after the divider. todo measure
-constexpr int kEncoderAdcAtZpos = 0;
-constexpr int kEncoderAdcAtMpos = 4095;
+// wired (SDA GP2, SCL GP3, OUT on GP26) but unused: steering runs open loop
 
 // ---- misc ----
 

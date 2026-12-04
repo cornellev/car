@@ -1,29 +1,21 @@
 // igvc peripheral controller, ported from merceves (erica/merceves, elec/src/merceves)
-// drives 2x BLD-510B (shared speed), steers with a DM542T stepper homed on an AS5600 encoder,
-// and talks COBS frames over usb. see README.md
+// drives 2x BLD-510B (shared speed), steers a DM542T stepper open loop by relative step counts,
+// and takes plain text commands over usb. see README.md
 
-#include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <optional>
-#include <span>
 
 #include "bldc_direction.hpp"
-#include "cobs.hpp"
 #include "common/interval.hpp"
 #include "config.hpp"
-#include "encoder_scale.hpp"
-#include "hardware/adc.h"
 #include "hardware/clocks.h"
-#include "hardware/i2c.h"
 #include "hardware/irq.h"
 #include "hardware/pwm.h"
 #include "pico/stdlib.h"
-#include "steering_angle.hpp"
-#include "steering_homing.hpp"
 #include "steering_motion.hpp"
 #include "steering_pulses.hpp"
 
@@ -37,7 +29,6 @@ constexpr float DRIVETRAIN_PWM_FREQ_HZ = 2'000.0f;  // BLD-510B SV takes 1-2 kHz
 constexpr uint32_t BLDC_REVERSE_DWELL_MS = 1'000;
 
 constexpr float STEPPER_MAX_FREQ_HZ = 17'500.0f;
-constexpr int32_t STEERING_HALF_RANGE_STEPS = 800;  // pulses from center to either limit
 constexpr float STEPPER_ACCELERATION = 40'000.0f;  // steps/s^2; applies to acceleration and braking
 constexpr uint STEPPER_PULSE_US = 3;  // DM542T: pulse high and low must each last at least 2.5 us
 constexpr uint STEPPER_DIR_SETUP_US = 5;     // DM542T: dir must lead the pulse edge by at least 5 us
@@ -50,11 +41,7 @@ constexpr uint16_t STEERING_IDLE_US = 1'000;        // while holding, re-plan ev
 constexpr uint16_t STEERING_MAX_PERIOD_US = 65'000;  // longest step interval the 16-bit counter allows
 
 constexpr uint32_t TELEMETRY_PERIOD_MS = 100;
-constexpr uint32_t ENCODER_SAMPLE_PERIOD_MS = 5;  // homing and SteeringAngle expect 5 ms samples
-constexpr uint32_t ENCODER_STATUS_PERIOD_MS = 100;
-constexpr uint ENCODER_ADC_SAMPLES = 8;  // averaged per sample
 
-static_assert(STEERING_HALF_RANGE_STEPS > 0);
 static_assert(STEPPER_ACCELERATION > 0.0f);
 static_assert(STEPPER_MAX_FREQ_HZ > 0.0f);
 static_assert(STEPPER_MAX_FREQ_HZ * (2 * STEPPER_PULSE_US) < 1'000'000.0f);
@@ -68,21 +55,12 @@ constexpr uint32_t DRIVETRAIN_WRAP = static_cast<uint32_t>(SYS_CLK_HZ / DRIVETRA
 static_assert(DRIVETRAIN_WRAP <= std::numeric_limits<uint16_t>::max(),
               "drivetrain PWM frequency too low for clkdiv = 1");
 
-constexpr EncoderScale encoder_scale{.zpos = kEncoderZpos,
-                                     .mpos = kEncoderMpos,
-                                     .adc_at_zpos = kEncoderAdcAtZpos,
-                                     .adc_at_mpos = kEncoderAdcAtMpos};
-static_assert(kEncoderZpos >= 0 && kEncoderZpos < 4096 && kEncoderMpos >= 0 && kEncoderMpos < 4096);
-// the AS5600 needs at least 18 degrees between ZPOS and MPOS
-static_assert(encoder_scale.span() >= 4096 * 18 / 360, "encoder range under 18 degrees");
-static_assert(kEncoderAdcAtZpos != kEncoderAdcAtMpos);
-
 uint32_t now_ms() { return to_ms_since_boot(get_absolute_time()); }
 
 // ---- steering stepper ----
 
 // shared between the main loop and the steering interrupt; see SteeringIrqBlock
-SteeringMotion steering_motion(STEERING_HALF_RANGE_STEPS, STEPPER_MAX_FREQ_HZ, STEPPER_ACCELERATION);
+SteeringMotion steering_motion(STEPPER_MAX_FREQ_HZ, STEPPER_ACCELERATION);
 SteeringPulses steering_pulses(steering_motion, STEPPER_PULSE_US, STEERING_IDLE_US, STEERING_MAX_PERIOD_US);
 
 // keeps the steering interrupt out while the main loop changes state it shares. don't nest
@@ -148,7 +126,7 @@ void init_motor(const SteeringMotor& motor) {
 void run_steering() {
     if (!gpio_get_out_level(kSteering.enable)) {
         // enable the driver right away, even for a centered target, and hold off stepping until it
-        // settles. it then stays enabled to hold position until a timeout stops steering
+        // settles. it then stays enabled to hold position until an X command stops steering
         gpio_put(kSteering.enable, 1);
         steering_pulses.resume(STEPPER_ENABLE_SETTLE_MS * 1000 / STEERING_IDLE_US);
     } else {
@@ -166,9 +144,10 @@ void run_steering() {
     }
 }
 
-void steer_to(float position) {
+// positive turns right, negative left, relative to wherever the current move ends
+void steer_by(int32_t steps) {
     const SteeringIrqBlock block;
-    steering_motion.set_target(position);
+    steering_motion.move_by(steps);
     run_steering();
 }
 
@@ -247,213 +226,111 @@ void stop_all() {
     stop_drivetrain();
 }
 
-// ---- AS5600 encoder ----
-// I2C programs the output range at boot (and again if the chip loses it), and polls STATUS.
-// the angle itself is read from the analog OUT on the ADC
-
-constexpr uint ENCODER_I2C_HZ = 100'000;
-constexpr uint ENCODER_TIMEOUT_US = 1'000;  // per I2C operation
-constexpr uint8_t ENCODER_ADDRESS = 0x36;
-constexpr uint8_t ENCODER_REG_ZPOS = 0x01;  // ZPOS, then MPOS, 12 bits each, high byte first
-constexpr uint8_t ENCODER_REG_CONF_LOW = 0x08;
-constexpr uint8_t ENCODER_REG_STATUS = 0x0B;
-constexpr uint8_t ENCODER_CONF_OUTS_MASK = 0x30;  // 00 = analog, full GND to VDD range
-constexpr uint8_t ENCODER_STATUS_MAGNET = 0x20;   // MD; 0x10 is ML (too weak), 0x08 MH (too strong)
-constexpr uint ENCODER_ADC_INPUT = kEncoderAdcPin - 26;
-
-static_assert(kEncoderAdcPin >= 26 && kEncoderAdcPin <= 29, "OUT needs an ADC pin");
-
-struct EncoderState {
-    uint16_t adc = 0;
-    uint16_t raw = 0;  // raw angle counts, from the ADC
-    uint8_t status = 0;
-    bool status_ok = false;   // the last STATUS read succeeded
-    bool configured = false;  // ZPOS, MPOS and OUTS hold our values, as of the last check
-
-    // trusted for homing and SteeringAngle
-    [[nodiscard]] bool valid() const {
-        return configured && status_ok && (status & ENCODER_STATUS_MAGNET);
-    }
-};
-
-EncoderState encoder;
-
-bool encoder_write(std::span<const uint8_t> bytes) {
-    return i2c_write_timeout_us(i2c1, ENCODER_ADDRESS, bytes.data(), bytes.size(), false,
-                                ENCODER_TIMEOUT_US) == static_cast<int>(bytes.size());
-}
-
-bool encoder_read(uint8_t reg, std::span<uint8_t> out) {
-    return i2c_write_timeout_us(i2c1, ENCODER_ADDRESS, &reg, 1, true, ENCODER_TIMEOUT_US) == 1 &&
-           i2c_read_timeout_us(i2c1, ENCODER_ADDRESS, out.data(), out.size(), false,
-                               ENCODER_TIMEOUT_US) == static_cast<int>(out.size());
-}
-
-constexpr std::array<uint8_t, 4> encoder_range_bytes() {
-    return {static_cast<uint8_t>(kEncoderZpos >> 8), static_cast<uint8_t>(kEncoderZpos & 0xFF),
-            static_cast<uint8_t>(kEncoderMpos >> 8), static_cast<uint8_t>(kEncoderMpos & 0xFF)};
-}
-
-// true if ZPOS, MPOS and OUTS already hold our values
-bool encoder_check_config() {
-    std::array<uint8_t, 4> range{};
-    std::array<uint8_t, 1> conf{};
-    return encoder_read(ENCODER_REG_ZPOS, range) && range == encoder_range_bytes() &&
-           encoder_read(ENCODER_REG_CONF_LOW, conf) && (conf[0] & ENCODER_CONF_OUTS_MASK) == 0;
-}
-
-// writes the range into the volatile registers (never burned to OTP) and selects the analog output.
-// each write takes effect at the output at least 1 ms later
-bool encoder_configure() {
-    const auto range = encoder_range_bytes();
-    std::array<uint8_t, 1> conf{};
-    if (!encoder_write(std::array<uint8_t, 3>{ENCODER_REG_ZPOS, range[0], range[1]})) return false;
-    sleep_ms(2);
-    if (!encoder_write(std::array<uint8_t, 3>{ENCODER_REG_ZPOS + 2, range[2], range[3]})) return false;
-    sleep_ms(2);
-    if (!encoder_read(ENCODER_REG_CONF_LOW, conf)) return false;
-    if (!encoder_write(std::array<uint8_t, 2>{
-            ENCODER_REG_CONF_LOW, static_cast<uint8_t>(conf[0] & ~ENCODER_CONF_OUTS_MASK)})) {
-        return false;
-    }
-    sleep_ms(2);
-    return encoder_check_config();
-}
-
-void init_encoder() {
-    i2c_init(i2c1, ENCODER_I2C_HZ);
-    gpio_set_function(kEncoderSdaPin, GPIO_FUNC_I2C);
-    gpio_set_function(kEncoderSclPin, GPIO_FUNC_I2C);
-    gpio_pull_up(kEncoderSdaPin);
-    gpio_pull_up(kEncoderSclPin);
-
-    adc_init();
-    adc_gpio_init(kEncoderAdcPin);
-    adc_select_input(ENCODER_ADC_INPUT);
-}
-
-// reprograms the range if it was lost (e.g. the chip browned out, which resets it to OTP), and reads STATUS
-void poll_encoder_status() {
-    encoder.configured = encoder_check_config() || encoder_configure();
-    std::array<uint8_t, 1> status{};
-    encoder.status_ok = encoder_read(ENCODER_REG_STATUS, status);
-    encoder.status = encoder.status_ok ? status[0] : 0;
-}
-
-void sample_encoder() {
-    uint32_t sum = 0;
-    for (uint i = 0; i < ENCODER_ADC_SAMPLES; i++) {
-        sum += adc_read();
-    }
-    encoder.adc = static_cast<uint16_t>(sum / ENCODER_ADC_SAMPLES);
-    encoder.raw = static_cast<uint16_t>(encoder_scale.raw_from_adc(encoder.adc));
-}
-
-SteeringHoming homing;
-SteeringAngle steering_angle;
-
-void update_homing() {
-    const auto previous_state = homing.state;
-    const SteeringIrqBlock block;
-    const int direction = homing.update(now_ms(), encoder.raw, encoder.valid(), steering_pulses.drained());
-    if (direction != 0) {
-        steering_pulses.jog(direction);
-        run_steering();
-    } else {
-        steering_pulses.stop();
-        if (homing.state == SteeringHoming::State::ready) {
-            steering_pulses.zero();
-            if (previous_state != SteeringHoming::State::ready)
-                steering_angle.reference(encoder.raw, now_ms());
-        }
-    }
-}
-
 // ---- serial protocol ----
-// every frame is COBS-encoded and ends in a 0x00 byte, so a dropped byte only loses one frame
-// decoded frame: [type u8][payload], all multi-byte values are little-endian
-//   host -> pico  MSG_DRIVE      0x01  f32 steering position [-1, 1], f32 drivetrain speed [-1, 1]
-//     steering: -1 = -half range, 0 = homed center, +1 = +half range
-//   pico -> host  MSG_TELEMETRY  0x02  every TELEMETRY_PERIOD_MS, 16 bytes:
-//     1  i32 steering pulses, relative to the latest homed center (boot until homing)
-//     5  u16 encoder ADC reading
-//     7  u16 encoder raw angle (0-4095), from the ADC
-//     9  u8  AS5600 STATUS, 0 if the read failed
-//     10 u8  flags: bit 0 STATUS read ok, bit 1 encoder range programmed, bit 2 commands arriving
-//     11 u8  homing state, SteeringHoming::State
-//     12 f32 steering degrees, positive left, NaN until homed or while the encoder is invalid
+// plain ascii lines, ended by '\n' (a '\r' is ignored). no framing or checksums
+//   host -> pico
+//     D <speed>   drivetrain speed [-1, 1], shared by both motors. send at least every
+//                 COMMAND_TIMEOUT_MS or the drivetrain coasts to a stop
+//     S <steps>   turn the steering by this many stepper pulses: positive right, negative left.
+//                 relative to where the current move ends, so moves add up. never resend one
+//     X           stop: drivetrain coasts, steering drops the rest of its move and disables
+//   every valid command refreshes the timeout. anything else is answered with "E <line>"
+//   pico -> host, every TELEMETRY_PERIOD_MS:
+//     T <position> <remaining> <link>
+//       position:  steering pulses sent since boot, positive right (counted, not measured)
+//       remaining: pulses left in the current move
+//       link:      1 while commands are arriving, 0 after a timeout
 
-static_assert(std::endian::native == std::endian::little, "frames are little-endian, same as the RP2040");
+constexpr size_t MAX_LINE_LEN = 32;           // longer lines are garbage and get dropped
+constexpr uint32_t COMMAND_TIMEOUT_MS = 200;  // stop the drivetrain if no valid command arrives for this long
 
-constexpr uint8_t MSG_DRIVE = 0x01;
-constexpr uint8_t MSG_TELEMETRY = 0x02;
-constexpr size_t DRIVE_FRAME_LEN = 1 + 2 * sizeof(float);
-constexpr size_t TELEMETRY_FRAME_LEN = 16;
-constexpr size_t MAX_ENCODED_LEN = 32;     // longer frames are garbage and get dropped
-constexpr uint32_t COMMAND_TIMEOUT_MS = 200;  // stop every motor if no valid command arrives for this long
-
-float read_f32(std::span<const uint8_t, sizeof(float)> bytes) {
-    std::array<uint8_t, sizeof(float)> raw;
-    std::ranges::copy(bytes, raw.begin());
-    return std::bit_cast<float>(raw);
-}
-
-template <class T>
-void write_le(std::span<uint8_t> frame, size_t offset, T value) {
-    std::ranges::copy(std::bit_cast<std::array<uint8_t, sizeof(T)>>(value), frame.begin() + offset);
-}
-
-// if the host isn't reading, the frame (or its end) is dropped instead of blocking; see CMakeLists.txt
+// if the host isn't reading, the line (or its end) is dropped instead of blocking; see CMakeLists.txt
 void send_telemetry(bool commands_arriving) {
-    std::array<uint8_t, TELEMETRY_FRAME_LEN> frame{MSG_TELEMETRY};
     int32_t position;
+    int32_t remaining;
     {
         const SteeringIrqBlock block;
         position = steering_pulses.position();
+        remaining = steering_motion.target() - position;
     }
-    write_le(frame, 1, position);
-    write_le(frame, 5, encoder.adc);
-    write_le(frame, 7, encoder.raw);
-    frame[9] = encoder.status;
-    frame[10] = static_cast<uint8_t>(encoder.status_ok | (encoder.configured << 1) | (commands_arriving << 2));
-    frame[11] = static_cast<uint8_t>(homing.state);
-    write_le(frame, 12, steering_angle.degrees());
-
-    std::array<uint8_t, cobs::max_encoded_size(TELEMETRY_FRAME_LEN) + 1> encoded;
-    size_t len = cobs::encode(frame, encoded);
-    encoded[len++] = 0;
-
-    // raw, since stdio would turn any 0x0A byte into 0x0D 0x0A
-    stdio_put_string(reinterpret_cast<const char*>(encoded.data()), static_cast<int>(len), false, false);
+    printf("T %ld %ld %d\n", static_cast<long>(position), static_cast<long>(remaining), commands_arriving ? 1 : 0);
 }
 
-// returns true if the frame was a valid drive command, which is then applied
-[[nodiscard]] bool handle_frame(std::span<const uint8_t> encoded) {
-    std::array<uint8_t, MAX_ENCODED_LEN> frame;
-    const std::optional<size_t> len = cobs::decode(encoded, frame);
-    if (len != DRIVE_FRAME_LEN || frame[0] != MSG_DRIVE) {
-        return false;
-    }
+// hand-rolled because newlib's strtof and strtol pull in the heap, which the build forbids.
+// text must be spaces, one number, then optional spaces
 
-    const auto payload = std::span(frame).first<DRIVE_FRAME_LEN>();
-    const float steering_position = read_f32(payload.subspan<1, sizeof(float)>());
-    const float drivetrain_speed = read_f32(payload.subspan<1 + sizeof(float), sizeof(float)>());
-    if (!std::isfinite(steering_position) || !std::isfinite(drivetrain_speed)) {
-        return false;
-    }
-
-    // the first command of a session homes steering; the drivetrain stays off until it's done
-    if (homing.state == SteeringHoming::State::idle) {
-        steering_angle.reset();
-        homing.start(now_ms());
-    }
-    if (homing.state != SteeringHoming::State::ready) return true;
-
-    steer_to(steering_position);
-    drive(drivetrain_speed);
-    return true;
+const char* skip_spaces(const char* text) {
+    while (*text == ' ') text++;
+    return text;
 }
 
+// [+-]digits[.digits], no exponent
+std::optional<float> parse_float(const char* text) {
+    text = skip_spaces(text);
+    const bool negative = *text == '-';
+    if (*text == '-' || *text == '+') text++;
+    float value = 0.0f;
+    float scale = 1.0f;
+    bool digits = false;
+    bool fraction = false;
+    for (; (*text >= '0' && *text <= '9') || (*text == '.' && !fraction); text++) {
+        if (*text == '.') {
+            fraction = true;
+            continue;
+        }
+        digits = true;
+        if (fraction) {
+            scale *= 0.1f;
+            value += static_cast<float>(*text - '0') * scale;
+        } else {
+            value = value * 10.0f + static_cast<float>(*text - '0');
+        }
+    }
+    if (!digits || *skip_spaces(text) != '\0' || !std::isfinite(value)) return std::nullopt;
+    return negative ? -value : value;
+}
+
+// [+-]digits, within int32
+std::optional<int32_t> parse_int(const char* text) {
+    text = skip_spaces(text);
+    const bool negative = *text == '-';
+    if (*text == '-' || *text == '+') text++;
+    int64_t value = 0;
+    bool digits = false;
+    for (; *text >= '0' && *text <= '9'; text++) {
+        digits = true;
+        value = value * 10 + (*text - '0');
+        if (value > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1) return std::nullopt;
+    }
+    if (negative) value = -value;
+    if (!digits || *skip_spaces(text) != '\0' || value > std::numeric_limits<int32_t>::max()) return std::nullopt;
+    return static_cast<int32_t>(value);
+}
+
+// returns true if the line was a valid command, which is then applied
+[[nodiscard]] bool handle_line(const char* line) {
+    line = skip_spaces(line);
+    const char cmd = *line;
+    const char* args = cmd ? line + 1 : line;
+    if (cmd == 'D' || cmd == 'd') {
+        const std::optional<float> speed = parse_float(args);
+        if (!speed) return false;
+        drive(*speed);
+        return true;
+    }
+    if (cmd == 'S' || cmd == 's') {
+        const std::optional<int32_t> steps = parse_int(args);
+        if (!steps) return false;
+        steer_by(*steps);
+        return true;
+    }
+    if (cmd == 'X' || cmd == 'x') {
+        if (*skip_spaces(args) != '\0') return false;
+        stop_all();
+        return true;
+    }
+    return false;
+}
 }  // namespace
 
 int main() {
@@ -468,15 +345,9 @@ int main() {
     }
     stop_all();
 
-    init_encoder();
-    poll_encoder_status();
-    sample_encoder();
-
     cev::Interval telemetry{.period_ms = TELEMETRY_PERIOD_MS};
-    cev::Interval encoder_sample{.period_ms = ENCODER_SAMPLE_PERIOD_MS};
-    cev::Interval encoder_status{.period_ms = ENCODER_STATUS_PERIOD_MS};
 
-    std::array<uint8_t, MAX_ENCODED_LEN> rx;
+    std::array<char, MAX_LINE_LEN + 1> rx;
     size_t rx_len = 0;
     bool rx_overflow = false;
     absolute_time_t last_command = get_absolute_time();
@@ -484,38 +355,33 @@ int main() {
 
     while (true) {
         const int c = getchar_timeout_us(0);
-        if (c >= 0) {
-            if (c == 0) {
-                if (!rx_overflow && handle_frame(std::span(rx).first(rx_len))) {
+        if (c == '\n') {
+            rx[rx_len] = '\0';
+            if (!rx_overflow && rx_len > 0) {
+                if (handle_line(rx.data())) {
                     last_command = get_absolute_time();
                     timed_out = false;
+                } else {
+                    printf("E %s\n", rx.data());
                 }
-                rx_len = 0;
-                rx_overflow = false;
-            } else if (rx_len < rx.size()) {
-                rx[rx_len++] = static_cast<uint8_t>(c);
+            }
+            rx_len = 0;
+            rx_overflow = false;
+        } else if (c >= 0 && c != '\r') {
+            if (rx_len < MAX_LINE_LEN) {
+                rx[rx_len++] = static_cast<char>(c);
             } else {
                 rx_overflow = true;
             }
         }
 
+        // the drivetrain coasts; steering finishes the move it was given and holds there
         if (!timed_out && absolute_time_diff_us(last_command, get_absolute_time()) > COMMAND_TIMEOUT_MS * 1000) {
-            stop_all();
+            stop_drivetrain();
             timed_out = true;
-            homing.reset();
         }
 
-        if (encoder_status.due()) {
-            poll_encoder_status();
-        }
-
-        if (encoder_sample.due()) {
-            sample_encoder();
-            steering_angle.update(encoder.raw, encoder.valid(), now_ms());
-            if (!timed_out && homing.active()) update_homing();
-        }
-
-        // sent whether or not commands are arriving, so the encoder can be read with the motors off
+        // sent whether or not commands are arriving
         if (telemetry.due()) {
             send_telemetry(!timed_out);
         }

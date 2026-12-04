@@ -14,6 +14,8 @@ Format: Name | function | quantity
 
 ### AS5600 (STEER_ENC0) | Magnetic steering encoder, tracks angle that the steering motor is turned to, communicates with PC via I2C, the steering angle is read in via an internal ADC on the PC's RP2040 | 1x
 
+Not used by the firmware yet: steering runs open loop.
+
 ## Device schema
                         
 Format: Device Name (Nodes connected to)

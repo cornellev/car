@@ -44,4 +44,4 @@ test-igvc:
         c++ -std=c++20 -Wall -Wextra -Werror "$test" -o "$out/$name"
         "$out/$name"
     done
-    cd elec/src/igvc/host && python3 -B -m unittest test_igvc_protocol
+    cd elec/src/igvc/host && python3 -B -m unittest test_igvc_protocol test_igvc_keys

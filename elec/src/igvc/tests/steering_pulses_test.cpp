@@ -58,8 +58,8 @@ struct SimulatedPwm {
 };
 
 // the intervals SteeringMotion asks for when run on its own
-static std::vector<uint32_t> reference_intervals(float target) {
-    SteeringMotion motion(RANGE, MAX_SPEED, ACCELERATION);
+static std::vector<uint32_t> reference_intervals(int32_t target) {
+    SteeringMotion motion(MAX_SPEED, ACCELERATION);
     motion.set_target(target);
     std::vector<uint32_t> intervals;
     for (auto step = motion.next_step(); step.direction != 0; step = motion.next_step()) {
@@ -70,16 +70,16 @@ static std::vector<uint32_t> reference_intervals(float target) {
 }
 
 int main() {
-    // full travel: same pulse timing as the planner on its own, and the count lands on target
+    // a long move: same pulse timing as the planner on its own, and the count lands on target
     {
-        SteeringMotion motion(RANGE, MAX_SPEED, ACCELERATION);
+        SteeringMotion motion(MAX_SPEED, ACCELERATION);
         SteeringPulses pulses(motion, PULSE_US, IDLE_US, MAX_US);
         SimulatedPwm pwm{pulses};
         pulses.resume();
-        motion.set_target(1.0f);
+        motion.set_target(RANGE);
         pwm.run_until_idle();
 
-        const auto expected = reference_intervals(1.0f);
+        const auto expected = reference_intervals(RANGE);
         assert(pwm.edges_us.size() == expected.size());
         for (size_t i = 1; i < pwm.edges_us.size(); i++) {
             assert(pwm.edges_us[i] - pwm.edges_us[i - 1] == expected[i]);
@@ -87,28 +87,28 @@ int main() {
         assert(pwm.position == RANGE && pulses.position() == RANGE && motion.position() == RANGE);
     }
 
-    // reversing mid-move: brakes, flips dir between pulses, and ends at the far limit
+    // reversing mid-move: brakes, flips dir between pulses, and ends on the new target
     {
-        SteeringMotion motion(RANGE, MAX_SPEED, ACCELERATION);
+        SteeringMotion motion(MAX_SPEED, ACCELERATION);
         SteeringPulses pulses(motion, PULSE_US, IDLE_US, MAX_US);
         SimulatedPwm pwm{pulses};
         pulses.resume();
-        motion.set_target(1.0f);
+        motion.set_target(RANGE);
         while (pwm.position < RANGE / 2) {
             pwm.period();
         }
-        motion.set_target(-1.0f);
+        motion.set_target(-RANGE);
         pwm.run_until_idle();
         assert(pwm.position == -RANGE && pulses.position() == -RANGE && motion.position() == -RANGE);
     }
 
     // stopping mid-move: scheduled pulses still go out, then nothing, and every count agrees
     {
-        SteeringMotion motion(RANGE, MAX_SPEED, ACCELERATION);
+        SteeringMotion motion(MAX_SPEED, ACCELERATION);
         SteeringPulses pulses(motion, PULSE_US, IDLE_US, MAX_US);
         SimulatedPwm pwm{pulses};
         pulses.resume();
-        motion.set_target(1.0f);
+        motion.set_target(RANGE);
         while (pwm.position < 700) {
             pwm.period();
         }
@@ -128,7 +128,7 @@ int main() {
 
         // resuming picks up from the counted position
         pulses.resume();
-        motion.set_target(0.0f);
+        motion.set_target(0);
         pwm.run_until_idle();
         assert(pwm.position == 0 && pulses.position() == 0 && motion.position() == 0);
     }
@@ -136,10 +136,10 @@ int main() {
     // holdoff after enabling: no pulse until it's over, and repeated resumes don't restart it
     {
         constexpr uint32_t HOLDOFF = 200;
-        SteeringMotion motion(RANGE, MAX_SPEED, ACCELERATION);
+        SteeringMotion motion(MAX_SPEED, ACCELERATION);
         SteeringPulses pulses(motion, PULSE_US, IDLE_US, MAX_US);
         SimulatedPwm pwm{pulses};
-        motion.set_target(1.0f);
+        motion.set_target(RANGE);
         pulses.resume(HOLDOFF);
         for (uint32_t i = 0; i < HOLDOFF; i++) {
             pulses.resume(HOLDOFF);  // a command arrives every period
@@ -153,10 +153,10 @@ int main() {
 
     // stopped from the start: never pulses
     {
-        SteeringMotion motion(RANGE, MAX_SPEED, ACCELERATION);
+        SteeringMotion motion(MAX_SPEED, ACCELERATION);
         SteeringPulses pulses(motion, PULSE_US, IDLE_US, MAX_US);
         SimulatedPwm pwm{pulses};
-        motion.set_target(1.0f);
+        motion.set_target(RANGE);
         for (int i = 0; i < 20; i++) {
             pwm.period();
         }

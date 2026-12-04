@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <limits>
 #include <random>
 
 constexpr int RANGE = 2000;
@@ -29,14 +30,14 @@ static int finish(SteeringMotion& motion, int expected) {
 }
 
 int main() {
-    SteeringMotion motion(RANGE, MAX_SPEED, ACCELERATION);
+    SteeringMotion motion(MAX_SPEED, ACCELERATION);
     assert(finish(motion, 0) == 0);
-    motion.set_target(1.0f);
+    motion.set_target(RANGE);
     float previous_speed = 0.0f;
     bool braking = false;
     for (int i = 0; i < RANGE; ++i) {
         // Repeated commands must not restart the ramp.
-        motion.set_target(1.0f);
+        motion.set_target(RANGE);
         const auto step = motion.next_step();
         assert(step.direction == 1);
         if (step.end_speed < previous_speed) {
@@ -52,19 +53,19 @@ int main() {
     }
     assert(braking && previous_speed == 0.0f);
     assert(finish(motion, RANGE) == 0);
-    motion.set_target(-2.0f);  // Clamp to the other travel limit.
+    motion.set_target(-RANGE);
     assert(finish(motion, -RANGE) == 2 * RANGE);
-    motion.set_target(0.0f);
+    motion.set_target(0);
     assert(finish(motion, 0) == RANGE);
-    motion.set_target(1.0f / RANGE);
+    motion.set_target(1);
     assert(finish(motion, 1) == 1);
 
     // Reverse during acceleration: the direction must change at zero speed.
-    motion.set_target(1.0f);
+    motion.set_target(RANGE);
     for (int i = 0; i < 300; ++i) {
         motion.step_taken(motion.next_step());
     }
-    motion.set_target(-1.0f);
+    motion.set_target(-RANGE);
     previous_speed = 1.0f;
     int previous_direction = 1;
     for (int i = 0; i < 5000; ++i) {
@@ -81,15 +82,15 @@ int main() {
     }
     assert(finish(motion, -RANGE) == 0);
 
-    // Timeout cancels motion without losing the count; restart uses that count.
-    motion.set_target(1.0f);
+    // stop() cancels motion without losing the count; restart uses that count.
+    motion.set_target(RANGE);
     for (int i = 0; i < 400; ++i) {
         motion.step_taken(motion.next_step());
     }
     const int stopped_position = motion.position();
     motion.stop();
     assert(finish(motion, stopped_position) == 0);
-    motion.set_target(0.0f);
+    motion.set_target(0);
     finish(motion, 0);
 
     // Targets changing inside the stopping distance, near limits, and at rest.
@@ -98,7 +99,7 @@ int main() {
     previous_direction = 1;
     for (int trial = 0; trial < 1000; ++trial) {
         const int target = static_cast<int>(random() % (2 * RANGE + 1)) - RANGE;
-        motion.set_target(static_cast<float>(target) / RANGE);
+        motion.set_target(target);
         for (unsigned i = 0, steps = random() % 500; i < steps; ++i) {
             const auto step = motion.next_step();
             if (!step.direction) {
@@ -119,12 +120,23 @@ int main() {
             previous_speed = 0.0f;
         }
     }
-    motion.set_target(0.0f);
+    motion.set_target(0);
     finish(motion, 0);
 
-    // A longer configurable range must reach and sustain the velocity cap.
-    SteeringMotion long_move(20000, MAX_SPEED, ACCELERATION);
-    long_move.set_target(1.0f);
+    // Relative moves add up, and a long one reaches and sustains the velocity cap.
+    motion.move_by(-300);
+    motion.move_by(100);
+    assert(motion.target() == -200);
+    finish(motion, -200);
+    motion.move_by(200);
+    finish(motion, 0);
+    SteeringMotion saturating(MAX_SPEED, ACCELERATION);
+    saturating.set_target(std::numeric_limits<int32_t>::max() - 1);
+    saturating.move_by(std::numeric_limits<int32_t>::max());
+    assert(saturating.target() == std::numeric_limits<int32_t>::max() - 1);
+
+    SteeringMotion long_move(MAX_SPEED, ACCELERATION);
+    long_move.set_target(20000);
     bool at_max = false;
     for (int i = 0; i < 20000; ++i) {
         const auto step = long_move.next_step();
