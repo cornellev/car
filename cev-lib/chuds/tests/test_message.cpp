@@ -214,11 +214,25 @@ TEST_CASE("make_stop is a severity stop carrying sender and reason") {
     CHECK(view->reason == StopReason::NodeFault);
 }
 
-TEST_CASE("read_stop rejects an emergency frame without the 2-byte body") {
-    const Message empty{.cls = Band::Emergency};
-    CHECK_FALSE(read_stop(empty).has_value());
-    const Message too_long{.cls = Band::Emergency, .body_len = 3};
-    CHECK_FALSE(read_stop(too_long).has_value());
+TEST_CASE("read_stop accepts an emergency frame of any length") {
+    const Message empty{.cls = Band::Emergency, .subaddress = 1};
+    const auto e = read_stop(empty);
+    REQUIRE(e.has_value());
+    CHECK(e->severity == 1);
+    CHECK(e->sender == 0);
+    CHECK(e->reason == StopReason::Unknown);
+
+    const Message sender_only{.cls = Band::Emergency, .body = {0x12, 0x03}, .body_len = 1};
+    const auto s = read_stop(sender_only);
+    REQUIRE(s.has_value());
+    CHECK(s->sender == 0x12);
+    CHECK(s->reason == StopReason::Unknown);  // byte 1 is past body_len
+
+    const Message too_long{.cls = Band::Emergency, .body = {0x12, 0x03}, .body_len = 12};
+    const auto l = read_stop(too_long);
+    REQUIRE(l.has_value());
+    CHECK(l->sender == 0x12);
+    CHECK(l->reason == StopReason::NodeFault);
 }
 
 TEST_CASE("read_stop needs the emergency class") {

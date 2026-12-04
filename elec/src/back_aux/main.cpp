@@ -171,7 +171,7 @@ int main() {
             }
             const chuds::Message& m = *rx;
             rx_log.log(m);
-            if (chuds::read_stop(m)) {
+            if (m.cls == chuds::Band::Emergency) {
                 stopped = true;
                 body    = chuds::BodyState{};
                 apply_body_state(body, wiper);

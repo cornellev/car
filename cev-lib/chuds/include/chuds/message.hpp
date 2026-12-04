@@ -166,16 +166,23 @@ struct StopView {
     StopReason reason{};
 };
 
-// read a STOP, or nullopt if the message is not a well-formed STOP
+// read a STOP, or nullopt if the message is not in the Emergency band
+// every Emergency frame is a STOP whatever its length, so a malformed one still stops the car
+// a field the body is too short to hold reads as 0
 [[nodiscard]] constexpr std::optional<StopView> read_stop(const Message& m) {
-    if (m.cls != Band::Emergency || m.body_len != round_up_fd_length(2)) {
+    if (m.cls != Band::Emergency) {
         return std::nullopt;
     }
 
+    const auto body = m.body_view();
     StopView s{};
     s.severity = m.subaddress;
-    s.sender   = m.body[0];
-    s.reason   = static_cast<StopReason>(m.body[1]);
+    if (!body.empty()) {
+        s.sender = body[0];
+    }
+    if (body.size() >= 2) {
+        s.reason = static_cast<StopReason>(body[1]);
+    }
 
     return s;
 }

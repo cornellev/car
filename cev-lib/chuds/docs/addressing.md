@@ -52,8 +52,9 @@ is: each struct in `catalog.hpp` owns its id as `kId`, and struct bodies follow
 - CAN-FD pads a frame up to the next valid size (0-8, 12, 16, 20, 24, 32, 48, 64 bytes), so a
   received body includes any padding.
 - `body_as<T>` accepts a frame only if its id is `T::kId` and its length is the padded size of `T`.
-- STOP has no `kId`, because its id varies with severity. `read_stop` matches the Emergency class
-  with a 2-byte body.
+- STOP has no `kId`, because its id varies with severity. Every Emergency frame is a STOP whatever its
+  length, so boards latch on the band alone. `read_stop` reads the sender and reason, and a
+  field the body is too short to hold reads as 0.
 
 ## Examples
 
