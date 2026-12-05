@@ -305,7 +305,7 @@ int MCP251863::writeAddr(uint16_t startAddr, const uint8_t* data, size_t len) {
         return 1;
     }
     MCP_TRY(writeAddrUnchecked(startAddr, data, len));
-    return crcCheckPassed();
+    return crcCheck() == CrcCheck::Passed;
 }
 
 int MCP251863::writeSafeByte(uint16_t addr, uint8_t value) {
@@ -317,14 +317,16 @@ int MCP251863::writeSafeByte(uint16_t addr, uint8_t value) {
     const uint16_t crc  = mcp_crc16(message, 3);
     uint8_t crcBytes[2] = {static_cast<uint8_t>(crc >> 8), static_cast<uint8_t>(crc)};
 
-    // a byte that failed its crc was not written, so sending it again is safe
+    // only a rejected byte is resent: WRITE_SAFE dropped it, while an Unknown one may have landed,
+    // and resending a trigger bit such as UINC would act on it twice
     for (int i = 0; i < 3; i++) {
         csSelect();
         spi_write_blocking(spi_, message, 3);
         spi_write_blocking(spi_, crcBytes, 2);
         csDeselect();
-        if (crcCheckPassed()) {
-            return 1;
+        const CrcCheck check = crcCheck();
+        if (check != CrcCheck::Rejected) {
+            return check == CrcCheck::Passed ? 1 : 0;
         }
     }
     return 0;
@@ -413,17 +415,19 @@ int MCP251863::readAddr(uint16_t startAddr, uint8_t* dst, size_t len) {
     return 0;
 }
 
-bool MCP251863::crcCheckPassed() {
+MCP251863::CrcCheck MCP251863::crcCheck() {
     uint8_t buff            = 0;
     const uint16_t crc_addr = std::to_underlying(RegisterAddress::REG_MCP_CRC);
-    MCP_TRY(readAddr(crc_addr + 2, &buff, 1));
+    if (readAddr(crc_addr + 2, &buff, 1) == 0) {
+        return CrcCheck::Unknown;
+    }
     if ((buff & 0b00000011) != 0) {  // FERRIF, CRCERRIF
         spiCrcErrors_++;
         const uint8_t zero = 0;
         (void)writeAddrUnchecked(crc_addr + 2, &zero, 1);
-        return false;
+        return CrcCheck::Rejected;
     }
-    return true;
+    return CrcCheck::Passed;
 }
 
 bool MCP251863::eccCheckPassed() {
@@ -540,6 +544,11 @@ int MCP251863::init(const InitConfig& config) {
 }
 
 int MCP251863::configureDevice(const InitConfig& config) {
+    // the chip can keep FERRIF from a transfer cut short by a reboot, which would read as a
+    // rejected write, so clear the crc flags before the first write
+    const uint8_t zero = 0;
+    (void)writeAddrUnchecked(std::to_underlying(RegisterAddress::REG_MCP_CRC) + 2, &zero, 1);
+
     // set ABAT: abort all pending transmissions
     (void)updateByte(std::to_underlying(RegisterAddress::REG_MCP_C1CON) + 3, 1 << 3, 1 << 3);
     (void)setControllerMode(ControllerMode::CMODE_MCP_CONF);

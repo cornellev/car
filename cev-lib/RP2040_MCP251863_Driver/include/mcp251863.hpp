@@ -277,7 +277,7 @@ class MCP251863 {
 
     DriverState state_ = DriverState::Uninitialized;
 
-    uint32_t spiCrcErrors_ = 0;  // counted by crcCheckPassed, reported in Status
+    uint32_t spiCrcErrors_ = 0;  // counted by crcCheck and readAddr, reported in Status
     uint32_t eccErrors_    = 0;  // counted by eccCheckPassed, reported in Status
 
     FifoInfo fifoInfo[31];
@@ -328,10 +328,13 @@ class MCP251863 {
     int writeAddr(uint16_t startAddr, const uint8_t* data, size_t len);
     // writeAddr without the CRC flag check
     int writeAddrUnchecked(uint16_t startAddr, const uint8_t* data, size_t len);
-    // one sfr byte with WRITE_SAFE, retried up to 3 times; 0 if every try failed its crc
+    // one sfr byte with WRITE_SAFE, resent up to 3 times while the chip rejects it
+    // 0 if every try was rejected, or if the crc flags could not be read
     int writeSafeByte(uint16_t addr, uint8_t value);
-    // reads and clears CRCERRIF/FERRIF, counts crc errors; false if either was set
-    bool crcCheckPassed();
+    // Unknown: the flags could not be read, so the last write may or may not have landed
+    enum class CrcCheck : uint8_t { Passed, Rejected, Unknown };
+    // reads and clears CRCERRIF/FERRIF after a write, counts a rejection
+    CrcCheck crcCheck();
     // reads and clears DEDIF/SECIF, counts an ecc error; false if either was set
     bool eccCheckPassed();
 
