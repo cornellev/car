@@ -31,12 +31,12 @@ struct Loopback {
     }
 };
 
-// a transport that hands back one reserved-class frame
+// a transport that hands back one reserved-band frame
 struct BadFrame {
     TxResult send(const CanFrame& /*f*/) { return {}; }
     RxResult recv() {
         CanFrame f{};
-        f.id  = CanId::from_raw(0x300);
+        f.id  = CanId::from_raw(0x400);
         f.len = 2;
         return f;
     }
@@ -94,9 +94,8 @@ static_assert(!CanReportStatus<Bus<Loopback>>);
 TEST_CASE("a bus sends and receives a message without the caller touching a frame") {
     Bus<Loopback> bus;
     const Message m{
-        .cls        = MsgClass::Command,
+        .band       = Band::Command,
         .subaddress = 0x40,
-        .type       = MsgType::Update,
         .body       = {0x01, 0x1E},
         .body_len   = 2,
     };
@@ -105,7 +104,7 @@ TEST_CASE("a bus sends and receives a message without the caller touching a fram
 
     const auto r = bus.recv();
     REQUIRE(r.has_value());
-    CHECK(r->cls == MsgClass::Command);
+    CHECK(r->band == Band::Command);
     CHECK(r->subaddress == 0x40);
     REQUIRE(r->body_view().size() == 2);
     CHECK(r->body_view()[1] == 0x1E);
@@ -115,10 +114,10 @@ TEST_CASE("a bus builds a struct body message in one send call") {
     Bus<Loopback> bus;
     BodyState state{};
     state.set_headlights(true);
-    CHECK(bus.send(MsgClass::Command, kBodyStateId, MsgType::Update, state).has_value());
+    CHECK(bus.send(state).has_value());
     const auto r = bus.recv();
     REQUIRE(r.has_value());
-    const auto back = body_as<BodyState>(*r);
+    const auto back = catalog_body<BodyState>(*r);
     REQUIRE(back.has_value());
     CHECK(back->raw() == state.raw());
 }
@@ -130,7 +129,7 @@ TEST_CASE("a quiet bus reports Empty") {
 
 TEST_CASE("a frame that does not decode reports why") {
     Bus<BadFrame> bus;
-    CHECK(bus.recv() == std::unexpected(RxError::UnknownClass));
+    CHECK(bus.recv() == std::unexpected(RxError::UnknownBand));
 }
 
 TEST_CASE("a message that cannot be encoded is an Error") {
@@ -161,7 +160,7 @@ TEST_CASE("a bus passes every receive error through") {
     }
 }
 
-TEST_CASE("a struct send with an invalid class never reaches the transport") {
+TEST_CASE("a message with an invalid band never reaches the transport") {
     int sends{};
     Bus<Scripted> bus{
         Scripted{
@@ -170,8 +169,7 @@ TEST_CASE("a struct send with an invalid class never reaches the transport") {
             .sends = &sends,
         },
     };
-    CHECK(bus.send(static_cast<MsgClass>(3), kBodyStateId, MsgType::Update, BodyState{}) ==
-          std::unexpected(TxError::Error));
+    CHECK(bus.send(Message{.band = static_cast<Band>(4)}) == std::unexpected(TxError::Error));
     CHECK(sends == 0);
 }
 
@@ -193,9 +191,9 @@ TEST_CASE("a bus forwards the controller status its transport reports") {
 TEST_CASE("bus forwards initialization retries and readiness") {
     struct Retryable {
         int attempts{};
-        TxResult send(const CanFrame&) { return {}; }
+        TxResult send(const CanFrame& /*frame*/) { return {}; }
         RxResult recv() { return std::unexpected(RxError::Empty); }
-        bool ready() const { return attempts >= 2; }
+        [[nodiscard]] bool ready() const { return attempts >= 2; }
         bool retry_init() { return ++attempts >= 2; }
     };
     Bus<Retryable> bus;

@@ -34,13 +34,10 @@ class StatusLed {
         gpio_put_masked(pins_, on_ ? pins_ : 0);
     }
 
-    // adopt a StatusBlink period aimed at node, called on every received message
+    // if m is a StatusBlink naming node, adopt its period, called on every received message
     void apply_status_blink(const chuds::Message& m, std::uint8_t node) {
-        if (m.subaddress != node) {
-            return;
-        }
         if (const auto b = chuds::catalog_body<chuds::StatusBlink>(m);
-            b && b->half_period_ms != 0) {
+            b && b->node == node && b->half_period_ms != 0) {
             blink_.period_ms = b->half_period_ms;
         }
     }
