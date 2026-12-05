@@ -5,7 +5,9 @@ Status: draft, pending team ratification.
 ## Id layout
 
 Every CHUDS frame uses an 11-bit standard CAN id. The top 3 bits are the band, and the low 8
-bits are the subaddress. The lower id wins arbitration, so the band order is the priority order.
+bits are the subaddress. When two nodes start sending at once, CAN lets the frame with the lower
+id through and the other node waits (this is arbitration). So the band order is the priority
+order.
 
 | Band      | Value | Id range      | Subaddress means         |
 | --------- | ----- | ------------- | ------------------------ |
@@ -15,14 +17,15 @@ bits are the subaddress. The lower id wins arbitration, so the band order is the
 | Status    | `3`   | `0x300-0x3FF` | source node block `0xNM` |
 | Reserved  | `4-7` | `0x400-0x7FF` | future bands             |
 
-- Telemetry and Status subaddresses are node blocks `0xNM`: node N in the high nibble, its message
-  M in the low nibble, so up to 16 messages per node. `catalog.hpp` checks at compile time that
-  every such id sits in a registered node's block.
-- The transports reject extended 29-bit, remote, and classic CAN frames (`ForeignFrame`).
+- Telemetry and Status subaddresses are node blocks `0xNM`: node N in the high hex digit, its
+  message M in the low hex digit, so up to 16 messages per node. `catalog.hpp` checks at compile
+  time that every such id sits in a registered node's block.
+- The transports reject frames that aren't 11-bit CAN-FD data frames: 29-bit ids, remote frames
+  (requests with no data), and classic CAN frames. These come back as `ForeignFrame`.
 - `decode` rejects reserved bands (`UnknownBand`) and lengths that are not a CAN-FD size
   (`BadLength`).
-- The bus is CHUDS-only. There is no magic byte or header, so any 11-bit CAN-FD frame in a valid
-  band decodes as CHUDS.
+- The bus carries only CHUDS. No marker byte or header says "this is CHUDS", so any 11-bit CAN-FD
+  frame in a valid band decodes as CHUDS.
 
 ## Bands
 
