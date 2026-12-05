@@ -1,25 +1,28 @@
 //! Drive the car from ackermann commands on `cev/commands/control`.
 //! Commands arrive in radians and m/s. Steering is closed-loop on the Pico's
 //! encoder angle and clamped at 11 degrees. Drivetrain duty is full scale at 2 m/s.
-//! Telemetry publishes wheel rot/s and that encoder angle in degrees.
+//! Telemetry publishes wheel rot/s and that encoder angle in radians.
+//! If no command arrives for 250 ms, speed and steering go to zero.
 //!
 //! usage: teleop [--dry-run] [serial port]
 //! --dry-run prints the commands instead of sending them.
 
-mod ackermann;
 mod config;
 mod protocol;
 
+use prost::Message;
 use std::io::Write;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serialport::SerialPort;
 
 const DEFAULT_PORT: &str = "/dev/serial/by-id/usb-Raspberry_Pi_Pico_505374175A8A7018-if00";
 const SEND_PERIOD: Duration = Duration::from_millis(20); // 50 Hz, well inside the firmware's 200 ms timeout
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(250);
 const REOPEN_PERIOD: Duration = Duration::from_secs(1);
 
-// Topic names retain the rpm suffix; payloads are JSON floats in rotations/second.
+// Topic names retain the rpm suffix. The field is revolutions per second.
 const RIGHT_WHEEL_KEY: &str = "cev/sensors/wheels/right_rpm";
 const LEFT_WHEEL_KEY: &str = "cev/sensors/wheels/left_rpm";
 const STEERING_ANGLE_KEY: &str = "cev/sensors/steering/steering_angle";
@@ -33,8 +36,32 @@ const STEERING_DEADBAND_DEG: f32 = 0.05;
 // shortcut: unmeasured; full duty is about 2 m/s. Feedforward only.
 const MAX_SPEED_MPS: f32 = 2.0;
 
+fn max_steering_deg() -> f32 {
+    static HW: OnceLock<Option<cev_config::Hardware>> = OnceLock::new();
+    HW.get_or_init(cev_config::Hardware::from_env)
+        .as_ref()
+        .map(|h| h.max_steering_deg as f32)
+        .unwrap_or(MAX_STEERING_DEG)
+}
+
 fn steering_target_deg(angle_rad: f32) -> f32 {
-    angle_rad.to_degrees().clamp(-MAX_STEERING_DEG, MAX_STEERING_DEG)
+    let limit = max_steering_deg();
+    angle_rad.to_degrees().clamp(-limit, limit)
+}
+
+/// A command older than the timeout, or none at all, stops the car.
+fn command_or_stop(age: Option<Duration>, steer: f64, speed: f64) -> (f64, f64) {
+    match age {
+        Some(age) if age <= COMMAND_TIMEOUT => (steer, speed),
+        _ => (0.0, 0.0),
+    }
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
 }
 
 // Positive angle is left. A positive Pico command steers right, so the correction is negated.
@@ -111,7 +138,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut rx = Vec::new();
     let mut steering_cmd = 0.0f32;
 
-    let mut ackermann = ackermann::AckermannCommand::default();
+    let mut steer = 0.0f64;
+    let mut speed = 0.0f64;
+    let mut command_at: Option<Instant> = None;
 
     let session = zenoh::open(zenoh::Config::default()).await.unwrap();
     let ack_sub = session.declare_subscriber(config::ACKERMANN_KEY).await?;
@@ -133,19 +162,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
                 let payload = sample.payload().to_bytes();
 
-                match serde_json::from_slice::<ackermann::AckermannCommand>(&payload) {
+                match cev_interfaces::AckermannCommand::decode(payload.as_ref()) {
                     Ok(command) => {
-                        ackermann.update(command.steering_angle, command.speed);
+                        steer = command.steering_angle_rad;
+                        speed = command.speed_mps;
+                        command_at = Some(Instant::now());
                     }
                     Err(e) => {
-                        eprintln!("failed to deserialize ackermann command: {e}");
+                        eprintln!("failed to decode ackermann command: {e}");
                     }
                 }
             }
 
             _ = send_tick.tick() => {
+                let (steer, speed) = command_or_stop(command_at.map(|t| t.elapsed()), steer, speed);
                 if dry_run {
-                    println!("steering: {:.3}, drivetrain: {:.3}", ackermann.steering_angle, ackermann.speed);
+                    println!("steering: {steer:.3}, drivetrain: {speed:.3}");
                     continue;
                 } else {
                     if port.is_none() {
@@ -157,8 +189,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         }
                     }
 
-                    let target_deg = steering_target_deg(ackermann.steering_angle as f32);
-                    let drivetrain = drivetrain_command(ackermann.speed as f32);
+                    let target_deg = steering_target_deg(steer as f32);
+                    let drivetrain = drivetrain_command(speed as f32);
 
                     if let Some(p) = port.as_mut()
                         && let Err(e) = p.write_all(&protocol::encode_drive(steering_cmd, drivetrain))
@@ -183,22 +215,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                     Some(measured) => steering_step(steering_cmd, target_deg, measured),
                                     None => 0.0,
                                 };
+                                let stamp = now_ns();
                                 if let Some(heading) = telemetry.steering_degrees {
-                                    if let Err(e) = steering_heading_pub
-                                        .put(heading.to_string())
-                                        .encoding(zenoh::bytes::Encoding::APPLICATION_JSON)
-                                        .await
-                                    {
+                                    let msg = cev_interfaces::SteeringAngle {
+                                        stamp_ns: stamp,
+                                        angle_rad: (heading as f64).to_radians(),
+                                    };
+                                    if let Err(e) = steering_heading_pub.put(msg.encode_to_vec()).await {
                                         eprintln!("\nsteering heading publish failed: {e}");
                                     }
                                 }
                                 eprint!("\rrps  left {left:7.10}  right {right:7.10}  steering {position:7} pulses ({heading:6.1} deg)  target {target_deg:5.2} deg cmd {steering_cmd:+.3}  encoder {encoder:24}  ");
                                 for (publisher, rps) in [(&right_wheel_pub, right), (&left_wheel_pub, left)] {
-                                    if let Err(e) = publisher
-                                        .put(rps.to_string())
-                                        .encoding(zenoh::bytes::Encoding::APPLICATION_JSON)
-                                        .await
-                                    {
+                                    let msg = cev_interfaces::WheelSpeed {
+                                        stamp_ns: stamp,
+                                        rev_per_s: rps as f64,
+                                    };
+                                    if let Err(e) = publisher.put(msg.encode_to_vec()).await {
                                         eprintln!("\nwheel telemetry publish failed: {e}");
                                     }
                                 }
@@ -257,6 +290,13 @@ mod tests {
             }
             assert!((measured - target).abs() <= STEERING_DEADBAND_DEG, "{measured}");
         }
+    }
+
+    #[test]
+    fn command_stops_when_it_goes_stale() {
+        assert_eq!(command_or_stop(None, 0.1, 1.0), (0.0, 0.0));
+        assert_eq!(command_or_stop(Some(Duration::from_millis(249)), 0.1, 1.0), (0.1, 1.0));
+        assert_eq!(command_or_stop(Some(Duration::from_millis(251)), 0.1, 1.0), (0.0, 0.0));
     }
 
     #[test]
