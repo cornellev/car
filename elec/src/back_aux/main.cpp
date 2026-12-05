@@ -23,8 +23,7 @@ using namespace chuds::back_aux;
 static_assert(kBrakeAdc >= 26 && kBrakeAdc <= 29);
 constexpr unsigned kBrakeChannel = kBrakeAdc - 26;
 
-constexpr std::uint32_t kPublishPeriodMs   = 100;
-constexpr std::uint32_t kBlinkHalfPeriodMs = 500;
+constexpr std::uint32_t kPublishPeriodMs = 100;
 // the leader must resend body state within this period or outputs fall back to their safe state
 constexpr std::uint32_t kCommandTimeoutMs = 1000;
 // a loop pass takes microseconds, so this only trips on a real hang, well inside the 1 s timeout
@@ -132,14 +131,7 @@ int main() {
     adc_init();
     adc_gpio_init(kBrakeAdc);
 
-    chuds::Bus<chuds::Mcp251863Transport> bus{chuds::Mcp251863Transport{{
-        .sck  = kSpiSck,
-        .mosi = kSpiMosi,
-        .miso = kSpiMiso,
-        .cs   = kMcpCs,
-        .stby = kMcpStby,
-        .nint = kMcpInt,
-    }}};
+    chuds::Bus<chuds::Mcp251863Transport> bus{chuds::Mcp251863Transport{kMcpPins}};
 
     if (!bus.ready()) {
         std::printf("can init failed\n");
@@ -153,7 +145,7 @@ int main() {
     bool stopped{};
     cev::Interval pub{kPublishPeriodMs};
     cev::Interval wiper_iv{kWiperTickMs};
-    cev::StatusLed status{kStatusLed, kBlinkHalfPeriodMs};
+    cev::StatusLed status{kStatusLed};
     cev::CanHealth can_health;
     cev::RxLog rx_log{kNodeId};
     absolute_time_t command_deadline = make_timeout_time_ms(kCommandTimeoutMs);
@@ -171,7 +163,7 @@ int main() {
             }
             const chuds::Message& m = *rx;
             rx_log.log(m);
-            if (m.cls == chuds::MsgClass::Emergency && m.type == chuds::MsgType::Stop) {
+            if (m.band == chuds::Band::Emergency) {
                 stopped = true;
                 body    = chuds::BodyState{};
                 apply_body_state(body, wiper);

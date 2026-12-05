@@ -17,30 +17,33 @@ Each device on the bus is a node.
 
 ## Messages and nodes
 
-Every message has an 11-bit CAN id. The top 3 bits are the message's class, and the low 8 bits are
-its subaddress. When two nodes send at once, the lower id goes first, so the class sets the
-priority:
+**Provisional until the team ratifies the id table.**
 
-| Class     | Ids     | The subaddress is       |
-| --------- | ------- | ----------------------- |
-| Emergency | `0x0NN` | the severity (STOP)     |
-| Command   | `0x1NN` | the node it's sent to   |
-| Telemetry | `0x2NN` | the node that sent it   |
+Every message has an 11-bit CAN id, and the id alone says what the message is. A frame carries
+only the message's body, up to 64 bytes, with no header. The top 3 bits of the id are the band,
+and the low 8 bits are the subaddress. When two nodes send at once, the lower id goes first, so
+the band sets the priority:
 
-`NN` is the subaddress, so `0x210` is telemetry from front_aux, whose subaddress is `0x10`. Each
-message also has a type, such as `Update` for normal data or `Stop`. The full layout is in
-[`docs/addressing.md`](docs/addressing.md).
+| Band      | Ids     | The subaddress is                                |
+| --------- | ------- | ------------------------------------------------ |
+| Emergency | `0x0NN` | the severity of a STOP                           |
+| Command   | `0x1NN` | the node it's sent to, or a broadcast to every node |
+| Telemetry | `0x2NM` | node `N` (high hex digit) and its message `M`    |
+| Status    | `0x3NM` | node `N` and its message `M`, like Telemetry     |
 
-| Node       | Subaddress | Telemetry (`0x2NN`)             | Drives from `BodyState`    |
-| ---------- | ---------- | ------------------------------- | -------------------------- |
-| front_aux  | `0x10`     | rpm_left, rpm_right, steering   | turn L/R, headlights, horn |
-| back_aux   | `0x20`     | rpm_left, rpm_right, brake      | turn L/R, wiper            |
-| joulemeter | `0x30`     | voltage, current, power, energy | none                       |
-| devboard   | `0x40`     | none                            | none                       |
+So `0x210` is message 0 of node `0x10` (front_aux): its telemetry. Each body struct in
+`catalog.hpp` owns its id as `kId`. The full layout is in [`docs/addressing.md`](docs/addressing.md).
+
+| Node       | Node id | Telemetry id and fields                   | Drives from `BodyState`    |
+| ---------- | ------- | ----------------------------------------- | -------------------------- |
+| front_aux  | `0x10`  | `0x210`: rpm_left, rpm_right, steering    | turn L/R, headlights, horn |
+| back_aux   | `0x20`  | `0x220`: rpm_left, rpm_right, brake       | turn L/R, wiper            |
+| joulemeter | `0x30`  | `0x230`: voltage, current, power, energy  | none                       |
+| devboard   | `0x40`  | none                                      | none                       |
 
 The messages:
 
-- **Telemetry (`0x2NN`):** each board sends its readings under its own subaddress.
+- **Telemetry:** each board sends its readings on its own telemetry id.
   - Every telemetry body starts with `ts`, the time in microseconds since that board booted. The
     boards' clocks are not synchronized.
   - `ts` is 32 bits, so it wraps back to 0 about every 71.6 minutes. To get the time between two
@@ -56,11 +59,12 @@ The messages:
     left as they were.
   - Turn signals light only while its blink bit is on. The VCU toggles that bit, so every board
     blinks in step.
-- **STOP (`0x000`):** sent only by the VCU. Every board goes to the same safe states and stays
-  there until it is reset.
-- **`StatusBlink` (`0x1NN`):** sets one board's status LED blink speed, as how long the LED stays
-  on and then off, in ms. Boards ignore 0 and go back to their default after a reset. Every dev
-  board running `elec/src/devboard` shares subaddress `0x40`, so one command reaches all of them.
+- **STOP (Emergency band, `0x000` is the most severe):** sent only by the VCU, with the sender and
+  a reason. Every board goes to the same safe states and stays there until it is reset.
+- **`StatusBlink` (`0x109`):** a broadcast that sets one board's status LED blink speed, as how
+  long the LED stays on and then off, in ms. Its `node` field names the board, and every other
+  board ignores it. Boards ignore 0 and go back to their default after a reset. Every dev board
+  running `elec/src/devboard` has node id `0x40`, so one command reaches all of them.
 
 ## Bus settings
 
@@ -198,9 +202,10 @@ Things to know:
   `Empty` only means nothing is waiting. `chuds::is_fault()` says whether the error is a real
   problem, such as the bus going off, and is false for `Empty`.
 - **Reading a message.** Use `catalog_body<T>(m)` to read message `m` as the body struct `T`. It
-  returns the struct only when `m` really is a `T`: the right class, one of `T`'s subaddresses,
-  and for a command, type `Update`. `body_as<T>` checks only that the size matches, so a different
-  message of the same size would pass it.
+  returns the struct only when `m` really is a `T`: its id is `T::kId`, and its length is `T`'s
+  size padded up to a valid CAN-FD length. It and `bus.send(body)` take only structs listed in
+  `AllMessages` in `catalog.hpp`. `body_as<T>` does the same check for any body struct, and is
+  meant for tests.
 - **Waiting for messages.** On the VCU, `bus.open("can0")` connects and `bus.wait(timeout)` sleeps
   until a frame arrives. Boards have neither: a board checks the chip for new messages on every
   pass of its main loop.
@@ -219,12 +224,12 @@ The headers are in `include/chuds/`, and everything is in namespace `chuds`.
 | ------------------------- | -------------------------------------------------------------------------- |
 | `chuds.hpp`               | Include this one. It pulls in everything except the two transports        |
 | `bus.hpp`                 | Sending and receiving messages, and checking the bus's health (`Bus<T>`)   |
-| `catalog.hpp`             | The car's nodes and the body struct of each message they send or accept    |
+| `catalog.hpp`             | The car's nodes, and each message's body struct and id                     |
 | `catalog_format.hpp`      | Printing a message as one readable line, for logs and debugging            |
 | `message.hpp`             | Turning a struct into a message, and reading a message back into a struct  |
 | `transport.hpp`           | The send and receive errors, and which of them mean real trouble           |
 | `frame.hpp`               | A raw CAN-FD frame, and the bus settings                                   |
-| `ids.hpp`                 | The 11-bit CAN id, split into class and subaddress                         |
+| `ids.hpp`                 | The 11-bit CAN id: band and subaddress, and helpers to build ids           |
 | `mcp_transport.hpp`       | Connecting to the bus on an RP2040 board                                   |
 | `socketcan_transport.hpp` | Connecting to the bus on Linux (the VCU)                                   |
 

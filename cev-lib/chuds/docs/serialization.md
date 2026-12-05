@@ -9,10 +9,10 @@ wire format. That is fast and simple, but it means not every struct is safe to s
 `make_message<T>` / `body_as<T>` accept a body only if all of these hold. The `WireBody` concept
 in `message.hpp` checks them.
 
-1. Opt-in marker: the struct declares `static constexpr bool is_chuds_wire_body = true;`.
+1. Opt-in marker: the struct owns its CAN id, `static constexpr CanId kId{Band::..., sub};`.
 2. Trivially copyable and standard-layout: a plain struct of data members, with no virtual
    functions, no custom copy or destructor, and every member at the same access level.
-3. `sizeof(T) <= 62` (fits the CAN-FD payload after the 2-byte header).
+3. `sizeof(T) <= 64` (fits the CAN-FD payload, which is just the body).
 4. No padding and no pointer members. Padding is the unused bytes the compiler may insert between
    fields to align them. Their values are undefined and would leak onto the bus.
    The check builds `T{}` at compile time, so the body must have a constexpr default constructor.
@@ -31,8 +31,8 @@ Two more rules hold for every body, each checked at compile time:
 The compiler can check padding and pointers (requirement 4), but not "meant to go on the wire". A
 stray `int` or an unrelated plain struct passes every other check.
 
-So a body declares itself safe to send by opting in. Anything not marked, such as a stray
-trivially-copyable type, is rejected at compile time.
+So a body declares itself safe to send by declaring its `kId`. Anything without one, such as a
+stray trivially-copyable type, is rejected at compile time.
 The author owns the parts the compiler cannot see: fixed-width fields and no `bool`.
 
 ## What is not checked
@@ -56,8 +56,7 @@ themselves.
    enums. No pointers, no `std::string`/`std::string_view`/`std::vector`/`std::span`, no
    `bool` (see above), and no bit-fields (their bit layout is up to the compiler).
 2. Order fields so there is no padding, then `static_assert(sizeof(T) == N)`.
-3. Add `static constexpr bool is_chuds_wire_body = true;` inside the struct. It is `static`, so it
-   takes up no bytes.
-4. Add `static constexpr MsgClass kClass` and either `static constexpr std::uint8_t kSubaddress`
-   for one address or a `kSubaddresses` array for several, so receivers read it with
-   `catalog_body<T>(m)`.
+3. Add `static constexpr CanId kId = node_id(Band::..., kNodeId, n);` inside the struct, or
+   `broadcast_id(n)` for a command to every node. It is `static`, so it takes up no bytes.
+4. Add the struct to `AllMessages` in `catalog.hpp`, so the id checks cover it. `bus.send(body)`
+   and `catalog_body<T>(m)` refuse to compile for a struct that is not listed.

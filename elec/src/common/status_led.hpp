@@ -12,12 +12,16 @@ namespace cev {
 // a StatusBlink command aimed at this node sets the period, a zero period is ignored
 class StatusLed {
    public:
-    StatusLed(unsigned pin, std::uint32_t half_period_ms) : blink_{half_period_ms} {
+    static constexpr std::uint32_t kDefaultHalfPeriodMs = 500;
+
+    explicit StatusLed(unsigned pin, std::uint32_t half_period_ms = kDefaultHalfPeriodMs)
+        : blink_{half_period_ms} {
         init(1U << pin);
     }
 
     template <class Pins>
-    StatusLed(const Pins& pins, std::uint32_t half_period_ms) : blink_{half_period_ms} {
+    explicit StatusLed(const Pins& pins, std::uint32_t half_period_ms = kDefaultHalfPeriodMs)
+        : blink_{half_period_ms} {
         std::uint32_t mask = 0;
         for (const unsigned pin : pins) {
             mask |= 1U << pin;
@@ -34,13 +38,10 @@ class StatusLed {
         gpio_put_masked(pins_, on_ ? pins_ : 0);
     }
 
-    // adopt a StatusBlink period aimed at node, called on every received message
+    // if m is a StatusBlink naming node, adopt its period, called on every received message
     void apply_status_blink(const chuds::Message& m, std::uint8_t node) {
-        if (m.subaddress != node) {
-            return;
-        }
         if (const auto b = chuds::catalog_body<chuds::StatusBlink>(m);
-            b && b->half_period_ms != 0) {
+            b && b->node == node && b->half_period_ms != 0) {
             blink_.period_ms = b->half_period_ms;
         }
     }
