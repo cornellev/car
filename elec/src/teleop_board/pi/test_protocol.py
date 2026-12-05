@@ -8,150 +8,176 @@ import unittest
 import protocol
 
 
-def firmware_crc32(data: bytes) -> int:
-    # Line-for-line port of Andre_Code_For_Thoma/src/crc32.c.
-    crc = 0xFFFFFFFF
+def firmware_cobs_encode(data: bytes) -> bytes:
+    # Line-for-line port of cobs_encode() in ../src/protocol.c.
+    out = bytearray(protocol.cobs_max_encoded(len(data)))
+    code_at, written, code = 0, 1, 1
     for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            mask = -(crc & 1) & 0xFFFFFFFF
-            crc = (crc >> 1) ^ (0xEDB88320 & mask)
-    return ~crc & 0xFFFFFFFF
+        if byte != 0:
+            out[written] = byte
+            written += 1
+            code += 1
+        if byte == 0 or code == 0xFF:
+            out[code_at] = code
+            code_at = written
+            written += 1
+            code = 1
+    out[code_at] = code
+    return bytes(out[:written])
 
 
-def telemetry_frame(sequence, angle=0, brake=0, rpm=(0, 0, 0, 0), throttle=0, status=0,
-                    steer_mv=0, brake_mv=0):
-    payload = struct.pack("<hHHHHHHHHH", angle, brake, *rpm, throttle, status,
-                          steer_mv, brake_mv)
-    return protocol.encode_frame(protocol.TYPE_TELEMETRY, sequence, payload)
+def telemetry_payload(steering_deg=0.0, brake=0.0, wheels=(0.0, 0.0, 0.0, 0.0), speed=0.0,
+                      throttle=0.0, status=0, steer_v=0.0, brake_v=0.0, brake_steps=0,
+                      firmware=protocol.FIRMWARE_VEHICLE, version=protocol.VERSION) -> bytes:
+    # Built field by field at the offsets in make_telemetry() (../main.c).
+    payload = bytearray(48)
+    struct.pack_into("<f", payload, 0, steering_deg)
+    struct.pack_into("<f", payload, 4, brake)
+    for i, wheel in enumerate(wheels):  # FL, FR, BR, BL
+        struct.pack_into("<f", payload, 8 + 4 * i, wheel)
+    struct.pack_into("<f", payload, 24, speed)
+    struct.pack_into("<f", payload, 28, throttle)
+    struct.pack_into("<H", payload, 32, status)
+    struct.pack_into("<f", payload, 34, steer_v)
+    struct.pack_into("<f", payload, 38, brake_v)
+    struct.pack_into("<i", payload, 42, brake_steps)
+    payload[46] = firmware
+    payload[47] = version
+    return bytes(payload)
 
 
-class CrcTest(unittest.TestCase):
-    def test_check_value(self):
-        self.assertEqual(protocol.crc32_ieee(b"123456789"), 0xCBF43926)
+def telemetry_frame(**fields) -> bytes:
+    return protocol.encode_frame(protocol.TYPE_TELEMETRY, telemetry_payload(**fields))
 
-    def test_matches_firmware_implementation(self):
+
+def decode_one(frame: bytes) -> protocol.Frame:
+    (parsed,) = protocol.FrameParser(synced=True).feed(frame)
+    return parsed
+
+
+class CobsTest(unittest.TestCase):
+    def test_known_bytes(self):
+        # Type 0x01 with f32 -0.5, f32 0.25.
+        frame = protocol.encode_frame(0x01, struct.pack("<ff", -0.5, 0.25))
+        self.assertEqual(frame, bytes.fromhex("02 01 01 01 02 bf 01 03 80 3e 00"))
+
+    def test_matches_firmware_encoder(self):
         rng = random.Random(1)
-        for length in range(0, 40):
-            data = bytes(rng.randrange(256) for _ in range(length))
-            self.assertEqual(protocol.crc32_ieee(data), firmware_crc32(data))
+        cases = [b"", b"\x00", b"\x00\x00", bytes(range(1, 255)), bytes(range(1, 256)),
+                 bytes(range(256)), bytes(600)]
+        cases += [bytes(rng.choice((0, 0, rng.randrange(256))) for _ in range(rng.randrange(300)))
+                  for _ in range(200)]
+        for data in cases:
+            encoded = protocol.cobs_encode(data)
+            self.assertEqual(encoded, firmware_cobs_encode(data))
+            self.assertNotIn(0, encoded)
+            self.assertLessEqual(len(encoded), protocol.cobs_max_encoded(len(data)))
+            self.assertEqual(protocol.cobs_decode(encoded, max_length=len(data)), data)
+
+    def test_decode_rejects_malformed(self):
+        self.assertIsNone(protocol.cobs_decode(b"\x05\x01\x02"))      # code runs past the end
+        self.assertIsNone(protocol.cobs_decode(b"\x03\x01\x00"))      # zero inside a block
+        self.assertIsNone(protocol.cobs_decode(b"\x01\x00"))          # zero code byte
+        self.assertIsNone(protocol.cobs_decode(protocol.cobs_encode(bytes(10)), max_length=9))
+
+    def test_max_encoded_matches_firmware(self):
+        # PROTO_MAX_ENCODED: COBS of type + 48-byte telemetry, plus the 0x00.
+        self.assertEqual(protocol.MAX_ENCODED, 51)
+        worst = protocol.encode_frame(protocol.TYPE_TELEMETRY, bytes(range(1, 49)))
+        self.assertLessEqual(len(worst), protocol.MAX_ENCODED)
 
 
 class EncodeTest(unittest.TestCase):
-    def test_command_layout(self):
-        frame = protocol.encode_command(0x1234, -12.34, 5.67, 42.5)
-        self.assertEqual(frame[:7], bytes([0xA5, 0x5A, 3, 1, 6, 0x34, 0x12]))
-        self.assertEqual(frame[7:13], struct.pack("<hHH", -1234, 567, 4250))
-        self.assertEqual(len(frame), 17)
-        (crc,) = struct.unpack("<I", frame[13:])
-        self.assertEqual(crc, firmware_crc32(frame[2:13]))
+    def drive(self, frame):
+        parsed = decode_one(frame)
+        self.assertEqual(parsed.type, protocol.TYPE_DRIVE)
+        self.assertEqual(len(parsed.payload), protocol.DRIVE_PAYLOAD)
+        return struct.unpack("<fff", parsed.payload)
+
+    def test_drive_is_si_floats(self):
+        frame = protocol.encode_drive(-12.5, 2.25, 0.5)
+        self.assertEqual(frame, protocol.cobs_encode(b"\x01" + struct.pack("<fff", -12.5, 2.25, 0.5))
+                         + b"\x00")
+        self.assertEqual(self.drive(frame), (-12.5, 2.25, 0.5))
+
+    def test_command_converts_operator_units(self):
+        steering, speed, brake = self.drive(protocol.encode_command(-12.34, 5.0, 42.5))
+        self.assertAlmostEqual(steering, -12.34, places=4)
+        self.assertAlmostEqual(speed, 5.0 * 0.44704, places=6)  # mph -> m/s
+        self.assertAlmostEqual(brake, 0.425, places=6)          # percent -> fraction
 
     def test_command_clamps_to_firmware_limits(self):
-        limit = round(protocol.STEER_ANGLE_MAX_DEG * 100)  # STEER_LIMIT_V, about 104 deg
-        frame = protocol.encode_command(1, 150.0, 99.0, 150.0)
-        self.assertEqual(struct.unpack("<hHH", frame[7:13]), (limit, 1000, 10000))
-        frame = protocol.encode_command(1, -150.0, -5.0, -1.0)
-        self.assertEqual(struct.unpack("<hHH", frame[7:13]), (-limit, 0, 0))
+        limit = protocol.STEER_ANGLE_MAX_DEG  # STEER_LIMIT_V, about 104 deg
+        steering, speed, brake = self.drive(protocol.encode_command(150.0, 99.0, 150.0))
+        self.assertAlmostEqual(steering, limit, places=4)
+        self.assertAlmostEqual(speed, protocol.SPEED_MAX_MPH * protocol.MPH_TO_MPS, places=5)
+        self.assertEqual(brake, 1.0)
+        self.assertEqual(self.drive(protocol.encode_command(-150.0, -5.0, -1.0))[1:], (0.0, 0.0))
+        self.assertAlmostEqual(self.drive(protocol.encode_command(-150.0, 0, 0))[0], -limit,
+                               places=4)
+
+    def test_non_finite_values_send_zero(self):
+        # The firmware would drop the whole frame; the client never sends one.
+        self.assertEqual(self.drive(protocol.encode_command(float("nan"), float("inf"),
+                                                            float("nan"))), (0.0, 0.0, 0.0))
 
     def test_steering_window_is_in_volts(self):
         self.assertAlmostEqual(protocol.STEER_ANGLE_MAX_DEG * abs(protocol.STEER_SENSOR_V_PER_DEG),
                                protocol.STEER_LIMIT_V)
         self.assertAlmostEqual(protocol.STEER_ZERO_V_MIN, 0.8)
         self.assertAlmostEqual(protocol.STEER_ZERO_V_MAX, 2.5)
-        frame = protocol.encode_command(1, float("nan"), float("inf"), float("nan"))
-        self.assertEqual(struct.unpack("<hHH", frame[7:13]), (0, 0, 0))
 
     def test_bench_brake_is_signed(self):
-        frame = protocol.encode_command(1, 0.0, 0.0, -42.5, brake_min=-100.0)
-        self.assertEqual(struct.unpack("<hHh", frame[7:13]), (0, 0, -4250))
-        frame = protocol.encode_command(1, 0.0, 0.0, -150.0, brake_min=-100.0)
-        self.assertEqual(struct.unpack("<hHh", frame[7:13]), (0, 0, -10000))
-
-    def test_sequence_wraps(self):
-        self.assertEqual(protocol.encode_command(0x10001, 0, 0, 0)[5:7], b"\x01\x00")
+        frame = protocol.encode_command(0.0, 0.0, -42.5, brake_min=-100.0)
+        self.assertAlmostEqual(self.drive(frame)[2], -0.425, places=6)
+        frame = protocol.encode_command(0.0, 0.0, -150.0, brake_min=-100.0)
+        self.assertEqual(self.drive(frame)[2], -1.0)
 
     def test_failsafe_layout(self):
-        frame = protocol.encode_failsafe(0x0102, protocol.FAILSAFE_REASON_CONTROLLER_LOST)
-        self.assertEqual(frame[:7], bytes([0xA5, 0x5A, 3, 3, 1, 0x02, 0x01]))
-        self.assertEqual(frame[7], 1)
-        (crc,) = struct.unpack("<I", frame[8:])
-        self.assertEqual(crc, firmware_crc32(frame[2:8]))
+        frame = protocol.encode_failsafe(protocol.FAILSAFE_REASON_CONTROLLER_LOST)
+        self.assertEqual(frame, bytes([0x03, 0x03, 0x01, 0x00]))
 
     def test_clutch_layout(self):
-        for engaged, value in ((True, 1), (False, 0)):
-            frame = protocol.encode_clutch(0x0203, engaged)
-            self.assertEqual(frame[:7], bytes([0xA5, 0x5A, 3, 4, 1, 0x03, 0x02]))
-            self.assertEqual(frame[7], value)
-            (crc,) = struct.unpack("<I", frame[8:])
-            self.assertEqual(crc, firmware_crc32(frame[2:8]))
+        self.assertEqual(protocol.encode_clutch(True), bytes([0x03, 0x04, 0x01, 0x00]))
+        self.assertEqual(protocol.encode_clutch(False), bytes([0x02, 0x04, 0x01, 0x00]))
+        self.assertEqual(decode_one(protocol.encode_clutch(False)),
+                         protocol.Frame(protocol.TYPE_CLUTCH, b"\x00"))
 
     def test_steer_trim_layout(self):
-        frame = protocol.encode_steer_trim(0x0203, -0.5)
-        self.assertEqual(frame[:7], bytes([0xA5, 0x5A, 3, 5, 2, 0x03, 0x02]))
-        self.assertEqual(struct.unpack("<h", frame[7:9])[0], -50)  # centidegrees, + = left
-        (crc,) = struct.unpack("<I", frame[9:])
-        self.assertEqual(crc, firmware_crc32(frame[2:9]))
-
-    def test_clutch_status_bit(self):
-        payload = struct.pack("<hHHHHHHHHH", 0, 0, 0, 0, 0, 0, 0,
-                              protocol.STATUS_CLUTCHES_ENGAGED, 0, 0)
-        self.assertTrue(protocol.Telemetry.from_payload(1, payload).clutches_engaged)
-        self.assertFalse(protocol.Telemetry.from_payload(1, bytes(20)).clutches_engaged)
-
-    def test_firmware_build_field(self):
-        base = struct.pack("<hHHHHHHHHH", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-        for build in (protocol.FIRMWARE_VEHICLE, protocol.FIRMWARE_BENCH,
-                      protocol.FIRMWARE_CALIBRATE):
-            t = protocol.Telemetry.from_payload(1, base + struct.pack("<H", build))
-            self.assertEqual(t.firmware, build)
-            self.assertEqual(t.calibration_firmware, build == protocol.FIRMWARE_CALIBRATE)
-
-    def test_brake_steps_field(self):
-        base = struct.pack("<hHHHHHHHHHH", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                           protocol.FIRMWARE_VEHICLE)
-        for steps in (0, 2400, -35, 100000):
-            t = protocol.Telemetry.from_payload(1, base + struct.pack("<i", steps))
-            self.assertEqual(t.brake_steps, steps)
-            self.assertEqual(t.firmware, protocol.FIRMWARE_VEHICLE)
-        # Firmware from before the step count still parses, without it.
-        self.assertIsNone(protocol.Telemetry.from_payload(1, base).brake_steps)
-        self.assertIsNone(protocol.Telemetry.from_payload(1, bytes(20)).brake_steps)
-
-    def test_legacy_telemetry_infers_build_from_bench_bit(self):
-        bench = struct.pack("<hHHHHHHHHH", 0, 0, 0, 0, 0, 0, 0,
-                            protocol.STATUS_BENCH_MODE, 0, 0)
-        self.assertEqual(protocol.Telemetry.from_payload(1, bench).firmware,
-                         protocol.FIRMWARE_BENCH)
-        self.assertEqual(protocol.Telemetry.from_payload(1, bytes(20)).firmware,
-                         protocol.FIRMWARE_VEHICLE)
-        with self.assertRaises(ValueError):
-            protocol.Telemetry.from_payload(1, bytes(21))
-
-    def test_older_version_frames_rejected(self):
-        body = struct.pack("<BBBH", 2, 2, 16, 9) + bytes(16)
-        stale = protocol.MAGIC + body + struct.pack("<I", firmware_crc32(body))
-        parser = protocol.FrameParser()
-        self.assertEqual(list(parser.feed(stale)), [])
-        self.assertGreater(parser.bad_frames, 0)
+        parsed = decode_one(protocol.encode_steer_trim(-0.5))
+        self.assertEqual(parsed.type, protocol.TYPE_STEER_TRIM)
+        self.assertEqual(parsed.payload, struct.pack("<f", -0.5))  # degrees, + = left
+        span = 2 * protocol.STEER_TRIM_MAX_DEG
+        self.assertEqual(decode_one(protocol.encode_steer_trim(1e40)).payload,
+                         struct.pack("<f", span))
+        self.assertEqual(decode_one(protocol.encode_steer_trim(float("nan"))).payload,
+                         struct.pack("<f", 0.0))
 
     def test_rejects_oversize_payload(self):
         with self.assertRaises(ValueError):
-            protocol.encode_frame(2, 0, bytes(protocol.MAX_PAYLOAD + 1))
+            protocol.encode_frame(2, bytes(protocol.MAX_PAYLOAD + 1))
 
 
-class ParserTest(unittest.TestCase):
-    def test_telemetry_fields_follow_main_c_layout(self):
-        frame = telemetry_frame(7, angle=-1550, brake=4250, rpm=(10, 20, 30, 40),
-                                throttle=1234, status=0b1001_1011_1101,
-                                steer_mv=1650, brake_mv=512)
-        (parsed,) = protocol.FrameParser().feed(frame)
-        t = protocol.Telemetry.from_payload(parsed.sequence, parsed.payload)
-        self.assertEqual(t.sequence, 7)
+class TelemetryTest(unittest.TestCase):
+    def test_fields_follow_main_c_layout(self):
+        status = 0b1001_1011_1101 | protocol.STATUS_CLUTCHES_ENGAGED
+        frame = telemetry_frame(steering_deg=-15.5, brake=0.425, wheels=(1.0, 2.0, 3.0, 4.0),
+                                speed=2.5, throttle=0.1234, status=status, steer_v=1.65,
+                                brake_v=0.512, brake_steps=-35, firmware=protocol.FIRMWARE_BENCH)
+        parsed = decode_one(frame)
+        self.assertEqual(parsed.type, protocol.TYPE_TELEMETRY)
+        t = protocol.Telemetry.from_payload(parsed.payload)
         self.assertAlmostEqual(t.steering_deg, -15.5)
-        self.assertAlmostEqual(t.brake_percent, 42.5)
-        self.assertEqual((t.rpm_front_left, t.rpm_front_right,
-                          t.rpm_back_right, t.rpm_back_left), (10, 20, 30, 40))
-        self.assertAlmostEqual(t.throttle_percent, 12.34)
+        self.assertAlmostEqual(t.brake_fraction, 0.425, places=6)
+        self.assertAlmostEqual(t.brake_percent, 42.5, places=4)
+        self.assertEqual((t.wheel_front_left, t.wheel_front_right,
+                          t.wheel_back_right, t.wheel_back_left), (1.0, 2.0, 3.0, 4.0))
+        self.assertEqual((t.rpm_front_left, t.rpm_back_left), (60.0, 240.0))
+        self.assertAlmostEqual(t.speed_mps, 2.5)
+        self.assertAlmostEqual(t.speed_mph, 2.5 / 0.44704, places=5)
+        self.assertAlmostEqual(t.throttle_fraction, 0.1234, places=6)
+        self.assertAlmostEqual(t.throttle_percent, 12.34, places=4)
+        self.assertEqual(t.status, status)
         self.assertTrue(t.command_active)
         self.assertFalse(t.steer_sensor_ok)
         self.assertTrue(t.brake_sensor_ok)
@@ -161,45 +187,87 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(t.faults, ["steering no progress", "brake overtravel"])
         self.assertTrue(t.steer_calibrated)
         self.assertFalse(t.brake_calibrated)
-        self.assertAlmostEqual(t.steering_volts, 1.65)
-        self.assertAlmostEqual(t.brake_volts, 0.512)
+        self.assertTrue(t.clutches_engaged)
+        self.assertAlmostEqual(t.steering_volts, 1.65, places=6)
+        self.assertAlmostEqual(t.brake_volts, 0.512, places=6)
+        self.assertEqual(t.brake_steps, -35)
+        self.assertEqual(t.firmware, protocol.FIRMWARE_BENCH)
+        self.assertEqual(t.protocol_version, 4)
 
-    def test_resyncs_through_garbage_and_split_reads(self):
-        stream = (b"\x00\xA5\xA5\x5A\xFF" + telemetry_frame(1) + b"\x5A\xA5"
-                  + telemetry_frame(2) + b"\xA5")
+    def test_brake_can_read_below_zero(self):
+        t = protocol.Telemetry.from_payload(telemetry_payload(brake=-0.02))
+        self.assertAlmostEqual(t.brake_percent, -2.0, places=4)
+
+    def test_firmware_build_field(self):
+        for build in (protocol.FIRMWARE_VEHICLE, protocol.FIRMWARE_BENCH,
+                      protocol.FIRMWARE_CALIBRATE, protocol.FIRMWARE_GAMEPAD):
+            t = protocol.Telemetry.from_payload(telemetry_payload(firmware=build))
+            self.assertEqual(t.firmware, build)
+            self.assertEqual(t.calibration_firmware, build == protocol.FIRMWARE_CALIBRATE)
+
+    def test_wrong_length_or_version_rejected(self):
+        for length in (20, 22, 26, 47, 49):  # including every v3 telemetry length
+            with self.assertRaises(ValueError):
+                protocol.Telemetry.from_payload(bytes(length))
+        with self.assertRaises(ValueError):
+            protocol.Telemetry.from_payload(telemetry_payload(version=3))
+
+
+class ParserTest(unittest.TestCase):
+    def test_split_reads_and_back_to_back_delimiters(self):
+        stream = (b"\x00" + telemetry_frame(steering_deg=1.0) + b"\x00\x00"
+                  + telemetry_frame(steering_deg=2.0))
         parser = protocol.FrameParser()
         frames = [f for byte in stream for f in parser.feed(bytes([byte]))]
-        self.assertEqual([f.sequence for f in frames], [1, 2])
+        self.assertEqual([protocol.Telemetry.from_payload(f.payload).steering_deg
+                          for f in frames], [1.0, 2.0])
+        self.assertEqual(parser.bad_frames, 0)
 
-    def test_bad_crc_is_dropped_and_next_frame_recovered(self):
-        corrupt = bytearray(telemetry_frame(1))
-        corrupt[9] ^= 0xFF
+    def test_drops_the_partial_frame_before_the_first_delimiter(self):
+        frame = telemetry_frame(steering_deg=3.0)
         parser = protocol.FrameParser()
-        frames = list(parser.feed(bytes(corrupt) + telemetry_frame(2)))
-        self.assertEqual([f.sequence for f in frames], [2])
+        frames = list(parser.feed(frame[5:] + frame))
+        self.assertEqual(len(frames), 1)
+        self.assertEqual((parser.good_frames, parser.bad_frames), (1, 0))
+
+    def test_corrupt_frame_is_dropped_and_next_recovered(self):
+        corrupt = bytearray(telemetry_frame(steering_deg=1.0))
+        corrupt[0] = 0x7F  # first code byte now runs past the end
+        parser = protocol.FrameParser(synced=True)
+        frames = list(parser.feed(bytes(corrupt) + telemetry_frame(steering_deg=2.0)))
+        self.assertEqual([protocol.Telemetry.from_payload(f.payload).steering_deg
+                          for f in frames], [2.0])
         self.assertEqual(parser.bad_frames, 1)
 
-    def test_oversize_length_is_rejected(self):
-        bogus = b"\xA5\x5A\x01\x02\x11\x00\x00"  # length 17 > MAX_PAYLOAD
-        frames = list(protocol.FrameParser().feed(bogus + telemetry_frame(3)))
-        self.assertEqual([f.sequence for f in frames], [3])
+    def test_overlong_run_is_dropped(self):
+        parser = protocol.FrameParser(synced=True)
+        frames = list(parser.feed(b"\x01" * (protocol.MAX_ENCODED + 5) + b"\x00"
+                                  + telemetry_frame(steering_deg=4.0)))
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(parser.bad_frames, 1)
+
+    def test_v3_frames_are_not_telemetry(self):
+        # A v3 telemetry frame (A5 5A, version 3, 26-byte payload, CRC) never
+        # comes out as v4 telemetry.
+        v3 = b"\xA5\x5A\x03\x02\x1A\x07\x00" + bytes(26) + b"\x12\x34\x56\x78"
+        parser = protocol.FrameParser(synced=True)
+        for frame in parser.feed(v3 * 3):
+            self.assertFalse(frame.type == protocol.TYPE_TELEMETRY
+                             and len(frame.payload) == protocol.TELEMETRY_PAYLOAD)
 
 
 class FakeFirmware:
-    """Serial stand-in that follows vehicle_accept_packet()'s sequence rule."""
+    """Serial stand-in that follows vehicle_accept_packet() and sends v4 telemetry."""
 
-    def __init__(self, last_sequence):
-        self.last_sequence = last_sequence
-        self.command_seen = last_sequence is not None
+    def __init__(self):
         self.last_accept = None
         self.failsafe_requested = False
         self.accepted = []
         self.clutch_requests = []
         self.trim_steps = []
         self.failsafe_count = 0
-        self.parser = protocol.FrameParser()
+        self.parser = protocol.FrameParser(synced=True)
         self.is_open = False
-        self.telemetry_sequence = 0
         self.next_telemetry = 0.0
         self.lock = threading.Lock()
         self.port = self.baudrate = self.timeout = self.write_timeout = self.dtr = None
@@ -220,24 +288,26 @@ class FakeFirmware:
     def write(self, data):
         with self.lock:
             for frame in self.parser.feed(data):
-                seq = frame.sequence
-                if self.command_seen and not 0 < ((seq - self.last_sequence) & 0xFFFF) < 0x8000:
+                length = len(frame.payload)
+                if frame.type == protocol.TYPE_CLUTCH and length == protocol.CLUTCH_PAYLOAD:
+                    self.clutch_requests.append(frame.payload[0])  # bench rule
                     continue
-                if frame.type == protocol.TYPE_CLUTCH:  # bench firmware rule
-                    self.last_sequence = seq
-                    self.clutch_requests.append(frame.payload[0])
+                if (frame.type == protocol.TYPE_STEER_TRIM
+                        and length == protocol.STEER_TRIM_PAYLOAD):
+                    self.trim_steps.append(struct.unpack("<f", frame.payload)[0])
+                    continue  # doesn't keep the link alive
+                is_drive = frame.type == protocol.TYPE_DRIVE and length == protocol.DRIVE_PAYLOAD
+                is_failsafe = (frame.type == protocol.TYPE_FAILSAFE
+                               and length == protocol.FAILSAFE_PAYLOAD)
+                if not is_drive and not is_failsafe:
                     continue
-                if frame.type == protocol.TYPE_STEER_TRIM:  # doesn't keep the link alive
-                    self.last_sequence = seq
-                    self.trim_steps.append(struct.unpack("<h", frame.payload)[0])
-                    continue
-                self.last_sequence, self.command_seen = seq, True
                 self.last_accept = time.monotonic()
-                self.failsafe_requested = frame.type == protocol.TYPE_FAILSAFE
-                if self.failsafe_requested:
+                self.failsafe_requested = is_failsafe
+                if is_failsafe:
                     self.failsafe_count += 1
                 else:
-                    self.accepted.append(struct.unpack("<hHH", frame.payload))
+                    self.accepted.append(tuple(round(v, 4) for v in
+                                               struct.unpack("<fff", frame.payload)))
         return len(data)
 
     def read(self, size):
@@ -246,19 +316,21 @@ class FakeFirmware:
         with self.lock:
             if now < self.next_telemetry:
                 return b""
-            self.next_telemetry = now + 0.2  # 5 Hz like the firmware
+            self.next_telemetry = now + 0.05  # 20 Hz like the firmware
             link = self.last_accept is not None and now - self.last_accept <= 0.5
             status = 0
             if link:
                 status |= protocol.STATUS_HOST_LINK_ACTIVE
                 status |= (protocol.STATUS_FAILSAFE_REQUESTED if self.failsafe_requested
                            else protocol.STATUS_COMMAND_ACTIVE)
-            self.telemetry_sequence += 1
-            return telemetry_frame(self.telemetry_sequence, status=status)
+            return telemetry_frame(status=status)
 
 
 @unittest.skipIf(os.environ.get("SKIP_LINK_TESTS"), "link tests disabled")
 class LinkTest(unittest.TestCase):
+    # set_command(5 deg, 1.5 mph, 20 %) as it arrives at the firmware.
+    SENT = (5.0, round(1.5 * protocol.MPH_TO_MPS, 4), 0.2)
+
     def run_link(self, firmware, seconds, failsafe=False, clutches=None, trims=()):
         try:
             import link
@@ -277,52 +349,56 @@ class LinkTest(unittest.TestCase):
             telemetry, _ = vehicle.latest_telemetry()
         return vehicle, telemetry
 
-    def test_commands_accepted_by_fresh_firmware(self):
-        firmware = FakeFirmware(last_sequence=None)
+    def test_commands_accepted(self):
+        firmware = FakeFirmware()
         vehicle, telemetry = self.run_link(firmware, 1.0)
         self.assertTrue(telemetry.command_active)
-        self.assertEqual(vehicle.stats.resyncs, 0)
-        self.assertIn((500, 150, 2000), firmware.accepted)
-        self.assertEqual(firmware.accepted[-1], (500, 0, 2000),
+        self.assertIn(self.SENT, firmware.accepted)
+        self.assertEqual(firmware.accepted[-1], (5.0, 0.0, 0.2),
                          "close() must send zero speed, keeping steering and brake")
+        self.assertEqual((vehicle.stats.bad_frames, vehicle.stats.ignored_frames), (0, 0))
 
     def test_no_clutch_frames_unless_requested(self):
-        firmware = FakeFirmware(last_sequence=None)
+        firmware = FakeFirmware()
         self.run_link(firmware, 0.5)
         self.assertEqual(firmware.clutch_requests, [])
 
     def test_clutch_requests_stream_alongside_commands(self):
-        firmware = FakeFirmware(last_sequence=None)
+        firmware = FakeFirmware()
         vehicle, telemetry = self.run_link(firmware, 1.0, clutches=False)
-        self.assertTrue(telemetry.command_active, "clutch frames must not break the sequence")
-        self.assertEqual(vehicle.stats.resyncs, 0)
+        self.assertTrue(telemetry.command_active)
         self.assertGreater(len(firmware.clutch_requests), 10)
         self.assertEqual(set(firmware.clutch_requests), {0})
 
     def test_trim_steps_are_sent_once_each(self):
-        firmware = FakeFirmware(last_sequence=None)
+        firmware = FakeFirmware()
         vehicle, telemetry = self.run_link(firmware, 1.0, trims=(0.5, 0.5, -0.5))
-        self.assertTrue(telemetry.command_active, "trim frames must not break the sequence")
-        self.assertEqual(vehicle.stats.resyncs, 0)
-        self.assertEqual(firmware.trim_steps, [50, 50, -50])
+        self.assertTrue(telemetry.command_active)
+        self.assertEqual(firmware.trim_steps, [0.5, 0.5, -0.5])
 
-    def test_failsafe_request_streams_without_resync(self):
-        firmware = FakeFirmware(last_sequence=None)
+    def test_failsafe_request_streams(self):
+        firmware = FakeFirmware()
         vehicle, telemetry = self.run_link(firmware, 2.0, failsafe=True)
         self.assertTrue(telemetry.failsafe_requested)
         self.assertFalse(telemetry.command_active)
-        self.assertEqual(vehicle.stats.resyncs, 0, "failsafe must not look like a stale link")
         self.assertGreater(firmware.failsafe_count, 20)
         self.assertTrue(firmware.failsafe_requested, "close() must stay in failsafe")
 
-    def test_recovers_when_firmware_remembers_a_newer_sequence(self):
-        # Firmware was driven by a previous client up to sequence 30000, so
-        # this client's sequence 1, 2, ... looks old and is ignored.
-        firmware = FakeFirmware(last_sequence=30000)
-        vehicle, telemetry = self.run_link(firmware, 5.0)
-        self.assertTrue(telemetry.command_active)
-        self.assertGreaterEqual(vehicle.stats.resyncs, 1)
-        self.assertIn((500, 150, 2000), firmware.accepted)
+    def test_wrong_telemetry_is_ignored(self):
+        firmware = FakeFirmware()
+        good = firmware.read
+
+        def read(size):
+            data = good(size)
+            if data:  # a 47-byte and a version-3 payload ahead of each good frame
+                data = (protocol.encode_frame(protocol.TYPE_TELEMETRY, bytes(47))
+                        + telemetry_frame(version=3, status=0xFFFF) + data)
+            return data
+
+        firmware.read = read
+        vehicle, telemetry = self.run_link(firmware, 0.5)
+        self.assertEqual(telemetry.status & protocol.STATUS_BENCH_MODE, 0)
+        self.assertGreater(vehicle.stats.ignored_frames, 0)
 
 
 if __name__ == "__main__":

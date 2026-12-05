@@ -9,7 +9,7 @@ except ImportError:  # pyserial missing; link.py imports it
     calibrate = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CONFIG_H = os.path.join(HERE, "..", "teleop_board_firmware", "src", "config.h")
+CONFIG_H = os.path.join(HERE, "..", "src", "config.h")
 SLOPE = 0.006715
 
 
@@ -95,8 +95,8 @@ class FakeLink:
 
     def __init__(self, firmware, clutches_engaged=False):
         status = protocol.STATUS_CLUTCHES_ENGAGED if clutches_engaged else 0
-        self.telemetry = protocol.Telemetry(1, 0, 0, 0, 0, 0, 0, 0, status, 1.2, 0.4,
-                                            firmware)
+        self.telemetry = protocol.Telemetry(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, status,
+                                            1.2, 0.4, firmware=firmware)
         self.error = None
 
     def __call__(self, *args, **kwargs):

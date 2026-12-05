@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Copies teleop_pi_scripts (and optionally the firmware UF2s) from this PC to the Pi.
+Copies these scripts (the pi folder this lives in) and optionally the firmware UF2s from this PC to the Pi.
 
 .DESCRIPTION
 Uses the tar, scp and ssh that ship with Windows 10/11. Text files are converted
@@ -18,9 +18,9 @@ param(
     [string]$User = "cev",
     # Relative to the Pi user's home directory.
     [string]$RemoteDir = "teleop-pi",
-    # Also copy the four firmware UF2s (vehicle, bench, calibrate, gamepad) to the Pi's home directory (where flash.sh looks).
+    # Also copy the four firmware UF2s (teleop_board, _bench, _calibrate, _gamepad) to the Pi's home directory (where flash.sh looks).
     [switch]$Firmware,
-    # Default: teleop_board_firmware\build next to this script.
+    # Default: the monorepo build, elec\build\src (each UF2 in its <variant>\ folder).
     [string]$FirmwareDir,
     # Run setup.sh on the Pi after copying.
     [switch]$Setup,
@@ -31,9 +31,9 @@ param(
 $ErrorActionPreference = "Stop"
 # $PSScriptRoot is empty in param() defaults on Windows PowerShell 5.1.
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not $FirmwareDir) { $FirmwareDir = Join-Path $here "teleop_board_firmware\build" }
+if (-not $FirmwareDir) { $FirmwareDir = Join-Path $here "..\..\..\build\src" }
 $target = "$User@$PiHost"
-$source = Join-Path $here "teleop_pi_scripts"
+$source = $here
 if ($Flash) { $Firmware = $true }
 
 function Invoke-Native([string]$what, [scriptblock]$command) {
@@ -43,9 +43,9 @@ function Invoke-Native([string]$what, [scriptblock]$command) {
 
 $firmwareFiles = @()
 if ($Firmware) {
-    foreach ($name in "andre_rp2040_controller.uf2", "andre_rp2040_controller_bench.uf2",
-                      "andre_rp2040_controller_calibrate.uf2", "andre_rp2040_controller_gamepad.uf2") {
-        $path = Join-Path $FirmwareDir $name
+    foreach ($variant in "teleop_board", "teleop_board_bench", "teleop_board_calibrate",
+                         "teleop_board_gamepad") {
+        $path = Join-Path $FirmwareDir "$variant\$variant.uf2"
         if (-not (Test-Path $path)) { throw "missing $path (build the firmware, or pass -FirmwareDir)" }
         $firmwareFiles += $path
     }

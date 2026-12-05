@@ -7,15 +7,15 @@
 // other builds use pico_stdio_usb's device-only config instead. CFG_TUSB_MCU
 // and CFG_TUSB_OS come from the SDK.
 
-#define CFG_TUD_ENABLED             1
-#define CFG_TUH_ENABLED             1
+#define CFG_TUD_ENABLED 1
+#define CFG_TUH_ENABLED 1
 
 // Device: what pico_stdio_usb's own config sets.
-#define CFG_TUD_CDC                 1
-#define CFG_TUD_CDC_RX_BUFSIZE      64
-#define CFG_TUD_CDC_TX_BUFSIZE      64
-#define CFG_TUD_CDC_EP_BUFSIZE      64
-#define CFG_TUD_VENDOR              0  // stdio_usb's reset interface has its own driver
+#define CFG_TUD_CDC            1
+#define CFG_TUD_CDC_RX_BUFSIZE 64
+#define CFG_TUD_CDC_TX_BUFSIZE 64
+#define CFG_TUD_CDC_EP_BUFSIZE 64
+#define CFG_TUD_VENDOR         0  // stdio_usb's reset interface has its own driver
 
 // Host: the DualSense's configuration descriptor (HID plus audio) is over 200
 // bytes.

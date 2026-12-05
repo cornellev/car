@@ -4,14 +4,14 @@ BENCH ONLY: drive the throttle output and the steering motor with the safety
 interlocks off, then put the normal firmware back (the bench_drive.sh equivalent).
 
 .DESCRIPTION
-Flashes andre_rp2040_controller_bench.uf2, whose throttle ignores calibration,
+Flashes teleop_board_bench.uf2, whose throttle ignores calibration,
 sensor and fault interlocks (brake > 5% and the comms timeout still cut it),
 and whose steering runs open loop: stick deflection sets the motor's speed (up
 to BENCH_STEER_MAX_STEPS_PER_S) and direction, centered stops it, no travel
 limits. The brake motor does the same from the right stick (up = toward
 applied, down = toward released). Wheels off the ground and both motors
 uncoupled. Quitting
-teleop (Q or Ctrl+C) restores andre_rp2040_controller.uf2. Closing the window
+teleop (Q or Ctrl+C) restores teleop_board.uf2. Closing the window
 instead skips that: run .\flash.ps1 afterwards.
 
 .EXAMPLE
@@ -19,7 +19,7 @@ instead skips that: run .\flash.ps1 afterwards.
 .\bench_drive.ps1 --input keyboard     # extra arguments go to teleop.py
 #>
 param(
-    # Defaults: the firmware build folder next to this one.
+    # Defaults: the monorepo build, elec\build\src\<variant>\<variant>.uf2.
     [string]$BenchUf2,
     [string]$NormalUf2,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$TeleopArgs
@@ -28,9 +28,9 @@ param(
 $ErrorActionPreference = "Stop"
 # $PSScriptRoot is empty in param() defaults on Windows PowerShell 5.1.
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$build = Join-Path $here "..\teleop_board_firmware\build"
-if (-not $BenchUf2) { $BenchUf2 = Join-Path $build "andre_rp2040_controller_bench.uf2" }
-if (-not $NormalUf2) { $NormalUf2 = Join-Path $build "andre_rp2040_controller.uf2" }
+$build = Join-Path $here "..\..\..\build\src"
+if (-not $BenchUf2) { $BenchUf2 = Join-Path $build "teleop_board_bench\teleop_board_bench.uf2" }
+if (-not $NormalUf2) { $NormalUf2 = Join-Path $build "teleop_board\teleop_board.uf2" }
 foreach ($file in $BenchUf2, $NormalUf2) {
     if (-not (Test-Path $file)) { throw "missing $file (build the firmware first)" }
 }

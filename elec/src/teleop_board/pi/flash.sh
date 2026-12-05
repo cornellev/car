@@ -2,9 +2,14 @@
 # Flash the RP2040 from the Pi: sh flash.sh [firmware.uf2]
 # Reboots the board into BOOTSEL over USB (1200-baud touch), copies the UF2 and
 # waits for the firmware to come back. Rebooting releases both clutches.
+# Default: ~/teleop_board.uf2 (where deploy_pi.ps1 -Firmware puts it), else,
+# run from the monorepo (elec/src/teleop_board/pi), the vehicle firmware in
+# elec/build/src/teleop_board/.
 set -eu
 
-UF2=${1:-$HOME/andre_rp2040_controller.uf2}
+UF2=${1:-$HOME/teleop_board.uf2}
+BUILT=$(dirname "$0")/../../../build/src/teleop_board/teleop_board.uf2
+if [ $# -eq 0 ] && [ ! -f "$UF2" ] && [ -f "$BUILT" ]; then UF2=$BUILT; fi
 PORT=${PORT:-/dev/ttyACM0}
 LABEL=/dev/disk/by-label/RPI-RP2
 

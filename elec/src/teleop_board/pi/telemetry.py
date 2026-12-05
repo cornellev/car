@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Stream RP2040 telemetry to the terminal, like `ros2 topic echo`.
 
-    python3 telemetry.py            # one readable line per message (5 Hz)
-    python3 telemetry.py --json     # one JSON object per line, for logging/piping
+    python3 telemetry.py            # one readable line per message (20 Hz)
+    python3 telemetry.py --json     # one JSON object per line (SI units), for logging/piping
     python3 telemetry.py --hz       # message rate only, like `ros2 topic hz`
 
 Listen-only: it never sends commands, so the clutches stay released. Don't run
@@ -24,13 +24,16 @@ WAIT_WARN_S = 1.0
 
 
 def telemetry_dict(t: protocol.Telemetry) -> dict:
+    """Every field in the wire's SI units (fractions 0..1, rot/s, m/s, volts)."""
     return {
-        "sequence": t.sequence,
         "steering_deg": t.steering_deg,
-        "brake_percent": t.brake_percent,
-        "throttle_percent": t.throttle_percent,
-        "rpm": {"front_left": t.rpm_front_left, "front_right": t.rpm_front_right,
-                "back_left": t.rpm_back_left, "back_right": t.rpm_back_right},
+        "brake_fraction": t.brake_fraction,
+        "throttle_fraction": t.throttle_fraction,
+        "speed_mps": t.speed_mps,
+        "wheel_rot_per_s": {"front_left": t.wheel_front_left,
+                            "front_right": t.wheel_front_right,
+                            "back_left": t.wheel_back_left,
+                            "back_right": t.wheel_back_right},
         "steering_volts": t.steering_volts,
         "brake_volts": t.brake_volts,
         "brake_steps": t.brake_steps,
@@ -48,6 +51,8 @@ def telemetry_dict(t: protocol.Telemetry) -> dict:
         "bench_mode": t.bench_mode,
         "clutches_engaged": t.clutches_engaged,
         "status": t.status,
+        "firmware": t.firmware,
+        "protocol_version": t.protocol_version,
     }
 
 
@@ -72,25 +77,24 @@ def format_line(t: protocol.Telemetry) -> str:
     flags.extend(f.upper() for f in t.faults)
     if t.steer_wrap_risk:
         flags.append(f"STEER-WRAP-RISK (needs {protocol.STEER_ZERO_V_MIN:.2f}..{protocol.STEER_ZERO_V_MAX:.2f} V)")
-    return (f"#{t.sequence:5d}  steer {t.steering_deg:+6.1f}° ({t.steering_volts:.3f} V)  "
-            f"brake {t.brake_percent:5.1f}% ({t.brake_volts:.3f} V"
-            f"{'' if t.brake_steps is None else f', {t.brake_steps:+d} steps'})  "
-            f"throttle {t.throttle_percent:5.1f}%  "
-            f"rpm FL {t.rpm_front_left:4d} FR {t.rpm_front_right:4d} "
-            f"BL {t.rpm_back_left:4d} BR {t.rpm_back_right:4d}  "
+    return (f"steer {t.steering_deg:+6.1f}° ({t.steering_volts:.3f} V)  "
+            f"brake {t.brake_percent:5.1f}% ({t.brake_volts:.3f} V, {t.brake_steps:+d} steps)  "
+            f"throttle {t.throttle_percent:5.1f}%  speed {t.speed_mph:4.1f} mph  "
+            f"rpm FL {t.rpm_front_left:4.0f} FR {t.rpm_front_right:4.0f} "
+            f"BL {t.rpm_back_left:4.0f} BR {t.rpm_back_right:4.0f}  "
             f"[{' '.join(flags) or 'ok'}]")
 
 
 def stream(link: VehicleLink, mode: str) -> int:
-    last_sequence = None
+    last = None
     last_warn = time.monotonic()  # give the first message a moment to arrive
     window_start = time.monotonic()
     window_count = 0
     while link.error is None:
         telemetry, age = link.latest_telemetry()
         now = time.monotonic()
-        if telemetry is not None and telemetry.sequence != last_sequence:
-            last_sequence = telemetry.sequence
+        if telemetry is not None and telemetry is not last:
+            last = telemetry
             window_count += 1
             if mode == "json":
                 print(json.dumps({"time": time.time(), **telemetry_dict(telemetry)}), flush=True)
@@ -98,7 +102,7 @@ def stream(link: VehicleLink, mode: str) -> int:
                 print(time.strftime("%H:%M:%S ") + format_line(telemetry), flush=True)
         elif age > WAIT_WARN_S and now - last_warn > WAIT_WARN_S:
             last_warn = now
-            print("waiting for telemetry (is the RP2040 running?)", file=sys.stderr, flush=True)
+            print(f"waiting for telemetry ({link.waiting_hint()})", file=sys.stderr, flush=True)
         if mode == "hz" and now - window_start >= 1.0:
             print(f"average rate: {window_count / (now - window_start):.2f} Hz", flush=True)
             window_start, window_count = now, 0

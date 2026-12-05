@@ -21,6 +21,6 @@ void hal_stepper_stop(uint step_pin);
 
 int hal_usb_read_byte(void);
 int hal_usb_connected(void);
-void hal_usb_write(const uint8_t *data, size_t length);
+void hal_usb_write(const uint8_t* data, size_t length);
 
 #endif

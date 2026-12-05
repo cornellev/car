@@ -1,48 +1,60 @@
-"""USB CDC framing shared with the RP2040 vehicle controller.
+"""USB CDC framing shared with the teleop board firmware (protocol version 4).
 
-Mirrors Andre_Code_For_Thoma/src/protocol.c and README.md. All multi-byte
-fields are little-endian:
+Mirrors ../src/protocol.c and make_telemetry() in ../main.c. Every frame is
+COBS-encoded and ends in one 0x00 byte; decoded it is [type u8][payload].
+Multi-byte fields are little-endian, floats IEEE-754 f32. There is no
+checksum, sequence number or header: USB checks each packet, and each type
+has a fixed payload length, so a frame of the wrong length is ignored.
 
-    offset  size  field
-    0       2     magic A5 5A
-    2       1     version (3)
-    3       1     type (1 = command, 2 = telemetry, 3 = failsafe request,
-                  4 = clutch, bench firmware only)
-    4       1     payload length
-    5       2     sequence
-    7       N     payload
-    7+N     4     CRC-32/IEEE over bytes 2..6 + payload
+    type  direction     payload
+    1     host->board   DRIVE: f32 steering deg (+ = left), f32 speed m/s (>= 0),
+                        f32 brake 0..1 of full (bench firmware: -1..1 motor rate)
+    2     board->host   TELEMETRY, 20 Hz, 48 bytes (Telemetry.from_payload)
+    3     host->board   FAILSAFE: u8 reason
+    4     host->board   CLUTCH: u8 0 release / 1 engage (bench and calibration firmware)
+    5     host->board   STEER_TRIM: f32 degree step, + = left
+
+The operator side of this package thinks in mph and percent; encode_command()
+converts to the wire's SI units, and Telemetry keeps SI fields with mph,
+percent and rpm properties for display.
 """
 
 from __future__ import annotations
 
 import math
 import struct
-import zlib
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
-MAGIC = b"\xA5\x5A"
-VERSION = 3
-TYPE_COMMAND = 1
+VERSION = 4  # PROTO_VERSION, reported in telemetry
+TYPE_DRIVE = 1
 TYPE_TELEMETRY = 2
 TYPE_FAILSAFE = 3
-TYPE_CLUTCH = 4  # bench firmware only; the vehicle firmware ignores it
+TYPE_CLUTCH = 4  # bench and calibration firmware only; the vehicle firmware ignores it
 TYPE_STEER_TRIM = 5  # shifts steering 0 deg by a step
 
 # Failsafe message reasons (informational; the firmware brakes the same way).
 FAILSAFE_REASON_CONTROLLER_LOST = 1
 
-HEADER_SIZE = 7
-CRC_SIZE = 4
-CMD_PAYLOAD = 6
+# Payload bytes after the type byte (PROTO_*_PAYLOAD).
+DRIVE_PAYLOAD = 12
 FAILSAFE_PAYLOAD = 1
 CLUTCH_PAYLOAD = 1
-TELEMETRY_PAYLOAD = 26  # uint16 firmware build (FIRMWARE_*), then int32 brake steps
-BUILD_TELEMETRY_PAYLOAD = 22  # firmware from before the brake step count
-LEGACY_TELEMETRY_PAYLOAD = 20  # firmware from before the build field
-TELEMETRY_PAYLOADS = (TELEMETRY_PAYLOAD, BUILD_TELEMETRY_PAYLOAD, LEGACY_TELEMETRY_PAYLOAD)
-MAX_PAYLOAD = TELEMETRY_PAYLOAD  # firmware rejects anything longer
+STEER_TRIM_PAYLOAD = 4
+TELEMETRY_PAYLOAD = 48
+MAX_PAYLOAD = TELEMETRY_PAYLOAD
+
+
+def cobs_max_encoded(length: int) -> int:
+    """Worst-case COBS size of length bytes, without the trailing 0x00 (PROTO_COBS_MAX)."""
+    return length + length // 254 + 1
+
+
+# Longest encoded frame with its 0x00 (PROTO_MAX_ENCODED). The firmware drops
+# longer runs between 0x00 bytes; so does FrameParser.
+MAX_ENCODED = cobs_max_encoded(1 + MAX_PAYLOAD) + 1
+
+MPH_TO_MPS = 0.44704
 
 # Firmware builds (FIRMWARE_BUILD in config.h).
 FIRMWARE_VEHICLE = 0
@@ -101,17 +113,50 @@ SPEED_MAX_MPH = 10.0
 BRAKE_MAX_PERCENT = 100.0
 
 
-def crc32_ieee(data: bytes) -> int:
-    # Same algorithm as src/crc32.c (reflected 0xEDB88320, init/xorout 0xFFFFFFFF).
-    return zlib.crc32(data) & 0xFFFFFFFF
+def cobs_encode(data: bytes) -> bytes:
+    """Standard COBS, byte for byte the firmware's cobs_encode(); no trailing 0x00."""
+    out = bytearray(b"\x00")
+    code_at, code = 0, 1
+    for byte in data:
+        if byte:
+            out.append(byte)
+            code += 1
+        if byte == 0 or code == 0xFF:
+            out[code_at] = code
+            code_at = len(out)
+            out.append(0)
+            code = 1
+    out[code_at] = code
+    return bytes(out)
 
 
-def encode_frame(frame_type: int, sequence: int, payload: bytes) -> bytes:
+def cobs_decode(data: bytes, max_length: int = 1 + MAX_PAYLOAD) -> Optional[bytes]:
+    """One frame without its 0x00, decoded as the firmware's cobs_decode() does.
+    None if it's malformed or decodes to more than max_length bytes."""
+    out = bytearray()
+    read, length = 0, len(data)
+    while read < length:
+        code = data[read]
+        read += 1
+        if code == 0 or read + code - 1 > length:
+            return None
+        for _ in range(code - 1):
+            if data[read] == 0:
+                return None
+            out.append(data[read])
+            read += 1
+        if code < 0xFF and read < length:
+            out.append(0)
+        if len(out) > max_length:
+            return None
+    return bytes(out)
+
+
+def encode_frame(frame_type: int, payload: bytes) -> bytes:
+    """[type][payload], COBS-encoded, with the trailing 0x00."""
     if len(payload) > MAX_PAYLOAD:
         raise ValueError(f"payload too long: {len(payload)} > {MAX_PAYLOAD}")
-    body = struct.pack("<BBBH", VERSION, frame_type, len(payload),
-                       sequence & 0xFFFF) + payload
-    return MAGIC + body + struct.pack("<I", crc32_ieee(body))
+    return cobs_encode(bytes([frame_type]) + payload) + b"\x00"
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -120,63 +165,101 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def encode_command(sequence: int, steering_deg: float, speed_mph: float,
-                   brake_percent: float,
+def encode_drive(steering_deg: float, speed_mps: float, brake_fraction: float) -> bytes:
+    """DRIVE frame in wire units, as given. The firmware clamps each value and
+    drops the frame if any is non-finite. Values beyond f32 range raise
+    OverflowError; encode_command() clamps first."""
+    return encode_frame(TYPE_DRIVE, struct.pack("<fff", steering_deg, speed_mps,
+                                                brake_fraction))
+
+
+def encode_command(steering_deg: float, speed_mph: float, brake_percent: float,
                    steer_min: float = STEER_ANGLE_MIN_DEG,
                    steer_max: float = STEER_ANGLE_MAX_DEG,
                    speed_max: float = SPEED_MAX_MPH,
                    brake_min: float = 0.0) -> bytes:
-    """Command payload: int16 centidegrees steering, uint16 centi-mph speed,
-    uint16 centi-percent brake target. The bench firmware reads the brake as
-    int16 (a signed motor rate); pass brake_min=-BRAKE_MAX_PERCENT for it.
-    0..100 % encodes the same either way."""
-    angle = round(_clamp(steering_deg, steer_min, steer_max) * 100.0)
-    speed = round(_clamp(speed_mph, 0.0, speed_max) * 100.0)
-    brake = round(_clamp(brake_percent, brake_min, BRAKE_MAX_PERCENT) * 100.0)
-    angle = max(-32768, min(32767, angle))
-    speed = max(0, min(65535, speed))
-    return encode_frame(TYPE_COMMAND, sequence, struct.pack("<hHh", angle, speed, brake))
+    """DRIVE frame from operator units: steering degrees (+ = left), speed mph,
+    brake percent. Clamped to the firmware's limits (non-finite values to 0),
+    then sent as m/s and a 0..1 brake fraction. The bench firmware reads the
+    brake as a signed motor rate; pass brake_min=-BRAKE_MAX_PERCENT for it."""
+    steering = _clamp(steering_deg, steer_min, steer_max)
+    speed = _clamp(speed_mph, 0.0, speed_max) * MPH_TO_MPS
+    brake = _clamp(brake_percent, brake_min, BRAKE_MAX_PERCENT) / 100.0
+    return encode_drive(steering, speed, brake)
 
 
-def encode_failsafe(sequence: int, reason: int) -> bytes:
+def encode_failsafe(reason: int) -> bytes:
     """Asks the firmware for failsafe braking (same as a comms timeout) while
-    keeping the link alive. Shares the command sequence counter."""
-    return encode_frame(TYPE_FAILSAFE, sequence, struct.pack("<B", reason & 0xFF))
+    keeping the link alive."""
+    return encode_frame(TYPE_FAILSAFE, struct.pack("<B", reason & 0xFF))
 
 
-def encode_clutch(sequence: int, engaged: bool) -> bytes:
-    """Bench firmware only: engage or release the clutches (once a command has
-    engaged them). Doesn't keep the link alive. Shares the command sequence
-    counter."""
-    return encode_frame(TYPE_CLUTCH, sequence, struct.pack("<B", 1 if engaged else 0))
+def encode_clutch(engaged: bool) -> bytes:
+    """Bench and calibration firmware only: engage or release the clutches.
+    Doesn't keep the link alive."""
+    return encode_frame(TYPE_CLUTCH, struct.pack("<B", 1 if engaged else 0))
 
 
-def encode_steer_trim(sequence: int, step_deg: float) -> bytes:
+def encode_steer_trim(step_deg: float) -> bytes:
     """Shifts steering 0 deg by step_deg (+ = left) and the limits with it,
     once per message. The firmware caps the total and clears it on reset (the
     bench firmware also on each clutch engage). Doesn't keep the link alive.
-    Shares the command sequence counter."""
-    step = max(-32768, min(32767, round(step_deg * 100.0)))
-    return encode_frame(TYPE_STEER_TRIM, sequence, struct.pack("<h", step))
+    One step never needs to exceed the full trim range, so it's clamped to
+    that (a non-finite step to 0)."""
+    span = 2.0 * STEER_TRIM_MAX_DEG
+    return encode_frame(TYPE_STEER_TRIM, struct.pack("<f", _clamp(step_deg, -span, span)))
+
+
+_TELEMETRY = struct.Struct("<ffffffffHffiBB")
+assert _TELEMETRY.size == TELEMETRY_PAYLOAD
 
 
 @dataclass(frozen=True)
 class Telemetry:
-    sequence: int
-    steering_deg: float
-    brake_percent: float
-    rpm_front_left: int
-    rpm_front_right: int
-    rpm_back_right: int
-    rpm_back_left: int
-    throttle_percent: float
+    steering_deg: float          # + = left, unclamped
+    brake_fraction: float        # measured brake, 0..1 of full (can read slightly below 0)
+    wheel_front_left: float      # wheel speeds in rot/s (magnitudes)
+    wheel_front_right: float
+    wheel_back_right: float
+    wheel_back_left: float
+    speed_mps: float             # vehicle speed, rear-wheel average
+    throttle_fraction: float     # throttle PWM duty, 0..1
     status: int
     steering_volts: float
     brake_volts: float
-    firmware: int = FIRMWARE_UNKNOWN  # FIRMWARE_*; legacy telemetry: from bit 14
-    # Brake motor steps past where the clutches engaged (+ = applying); None
-    # from firmware that doesn't report it.
-    brake_steps: Optional[int] = None
+    # Brake motor steps past where the clutches engaged (+ = applying).
+    brake_steps: int = 0
+    firmware: int = FIRMWARE_UNKNOWN  # FIRMWARE_*
+    protocol_version: int = VERSION
+
+    # Display units.
+    @property
+    def brake_percent(self) -> float:
+        return self.brake_fraction * 100.0
+
+    @property
+    def throttle_percent(self) -> float:
+        return self.throttle_fraction * 100.0
+
+    @property
+    def speed_mph(self) -> float:
+        return self.speed_mps / MPH_TO_MPS
+
+    @property
+    def rpm_front_left(self) -> float:
+        return self.wheel_front_left * 60.0
+
+    @property
+    def rpm_front_right(self) -> float:
+        return self.wheel_front_right * 60.0
+
+    @property
+    def rpm_back_right(self) -> float:
+        return self.wheel_back_right * 60.0
+
+    @property
+    def rpm_back_left(self) -> float:
+        return self.wheel_back_left * 60.0
 
     @property
     def calibration_firmware(self) -> bool:
@@ -243,80 +326,61 @@ class Telemetry:
         return not self.status & STATUS_BRAKE_UNCALIBRATED
 
     @classmethod
-    def from_payload(cls, sequence: int, payload: bytes) -> "Telemetry":
-        if len(payload) not in TELEMETRY_PAYLOADS:
-            raise ValueError(f"telemetry payload must be one of {TELEMETRY_PAYLOADS} bytes")
-        (angle, brake, fl, fr, br, bl, throttle, status,
-         steer_mv, brake_mv) = struct.unpack("<hHHHHHHHHH", payload[:20])
-        if len(payload) >= BUILD_TELEMETRY_PAYLOAD:
-            (firmware,) = struct.unpack("<H", payload[20:22])
-        else:  # older firmware: only the bench build flagged itself
-            firmware = FIRMWARE_BENCH if status & STATUS_BENCH_MODE else FIRMWARE_VEHICLE
-        brake_steps = None
-        if len(payload) >= TELEMETRY_PAYLOAD:
-            (brake_steps,) = struct.unpack("<i", payload[22:26])
-        # Brake percent is unclamped in the firmware, saturated here to 0..655.35.
-        return cls(sequence, angle / 100.0, brake / 100.0, fl, fr, br, bl,
-                   throttle / 100.0, status, steer_mv / 1000.0, brake_mv / 1000.0, firmware,
-                   brake_steps)
+    def from_payload(cls, payload: bytes) -> "Telemetry":
+        """Parses a TELEMETRY payload (after the type byte). ValueError if it
+        isn't TELEMETRY_PAYLOAD bytes or reports another protocol version."""
+        if len(payload) != TELEMETRY_PAYLOAD:
+            raise ValueError(f"telemetry payload must be {TELEMETRY_PAYLOAD} bytes, "
+                             f"got {len(payload)}")
+        (steering, brake, fl, fr, br, bl, speed, throttle, status, steer_v, brake_v,
+         brake_steps, firmware, version) = _TELEMETRY.unpack(payload)
+        if version != VERSION:
+            raise ValueError(f"telemetry protocol version {version}, expected {VERSION}")
+        return cls(steering, brake, fl, fr, br, bl, speed, throttle, status, steer_v,
+                   brake_v, brake_steps, firmware, version)
 
 
 @dataclass(frozen=True)
 class Frame:
     type: int
-    sequence: int
     payload: bytes
 
 
 class FrameParser:
-    """Stream resynchronizing parser with the same rules as proto_rx_push()."""
+    """Splits a byte stream at 0x00 and COBS-decodes each frame, with the same
+    rules as proto_rx_push(): a run longer than MAX_ENCODED bytes or one that
+    doesn't decode is dropped (bad_frames), and empty runs are skipped. Type
+    and length are the caller's to check.
 
-    def __init__(self) -> None:
+    Unless synced, everything before the first 0x00 is dropped without
+    counting it: a port opened mid-stream starts inside a frame."""
+
+    def __init__(self, synced: bool = False) -> None:
         self._buffer = bytearray()
+        self._overflow = False
+        self._synced = synced
         self.good_frames = 0
         self.bad_frames = 0
 
     def feed(self, data: bytes) -> Iterator[Frame]:
-        self._buffer.extend(data)
-        while True:
-            frame = self._next_frame()
-            if frame is None:
-                return
-            yield frame
-
-    def _next_frame(self) -> Optional[Frame]:
-        buf = self._buffer
-        while len(buf) >= 2:
-            start = buf.find(MAGIC)
-            if start < 0:
-                # Keep a trailing A5 in case its 5A has not arrived yet.
-                del buf[:len(buf) - 1 if buf[-1] == MAGIC[0] else len(buf)]
-                return None
-            if start:
-                del buf[:start]
-            if len(buf) < HEADER_SIZE:
-                return None
-
-            length = buf[4]
-            if buf[2] != VERSION or length > MAX_PAYLOAD:
-                self.bad_frames += 1
-                del buf[:1]
+        for byte in data:
+            if byte:
+                if len(self._buffer) < MAX_ENCODED:
+                    self._buffer.append(byte)
+                else:
+                    self._overflow = True
                 continue
-
-            frame_length = HEADER_SIZE + length + CRC_SIZE
-            if len(buf) < frame_length:
-                return None
-
-            crc_offset = HEADER_SIZE + length
-            (received,) = struct.unpack_from("<I", buf, crc_offset)
-            if received != crc32_ieee(bytes(buf[2:crc_offset])):
-                self.bad_frames += 1
-                del buf[:1]
+            encoded, overflow = bytes(self._buffer), self._overflow
+            self._buffer.clear()
+            self._overflow = False
+            if not self._synced:
+                self._synced = True
                 continue
-
-            frame = Frame(buf[3], buf[5] | (buf[6] << 8),
-                          bytes(buf[HEADER_SIZE:crc_offset]))
-            del buf[:frame_length]
+            if not encoded and not overflow:
+                continue
+            decoded = None if overflow else cobs_decode(encoded)
+            if not decoded:
+                self.bad_frames += 1
+                continue
             self.good_frames += 1
-            return frame
-        return None
+            yield Frame(decoded[0], decoded[1:])

@@ -9,10 +9,10 @@ both clutches.
 
 .EXAMPLE
 .\flash.ps1
-.\flash.ps1 -Uf2 ..\teleop_board_firmware\build\andre_rp2040_controller_bench.uf2
+.\flash.ps1 -Uf2 ..\..\..\build\src\teleop_board_bench\teleop_board_bench.uf2
 #>
 param(
-    # Default: the normal firmware in the firmware build folder next to this one.
+    # Default: the vehicle firmware in the monorepo build, elec\build\src\teleop_board.
     [string]$Uf2,
     # Default: the RP2040's COM port, found by its USB vendor ID.
     [string]$Port
@@ -22,7 +22,7 @@ $ErrorActionPreference = "Stop"
 # $PSScriptRoot is empty in param() defaults on Windows PowerShell 5.1.
 if (-not $Uf2) {
     $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-    $Uf2 = Join-Path $here "..\teleop_board_firmware\build\andre_rp2040_controller.uf2"
+    $Uf2 = Join-Path $here "..\..\..\build\src\teleop_board\teleop_board.uf2"
 }
 
 function Find-Rp2040Port {

@@ -1,27 +1,32 @@
-# RP2040 Vehicle Controller
+# teleop_board
+
+RP2040 firmware for the teleop board: steering and brake steppers, clutches, throttle, and wheel speed and position sensors, driven over USB by the Pi (`pi/`) or the Zenoh node (`auto/teleop_board`). The board's hardware and schematics live in the Teleoperation_V1.1 Altium project.
 
 ## Build
 
-Install the Raspberry Pi Pico SDK and its ARM GNU toolchain, then set `PICO_SDK_PATH` to the SDK directory. From PowerShell:
+Set up `elec/` as in [elec/README.md](../../README.md), then from `elec/`:
 
-```powershell
-cmake -S . -B build -G Ninja
-cmake --build build
+```sh
+just build                               # every board, these four included
+just build-target teleop_board           # one variant
+just flash teleop_board                  # build and flash over USB (picotool)
 ```
 
-The UF2 file is generated at `build/andre_rp2040_controller.uf2`. Hold BOOTSEL while connecting the board, then copy the UF2 to the mounted RP2040 drive.
+Each variant's UF2 is at `build/src/<variant>/<variant>.uf2` under `elec/`: `teleop_board` (vehicle), `teleop_board_bench`, `teleop_board_calibrate` and `teleop_board_gamepad`. To flash by hand, hold BOOTSEL while connecting the board, then copy the UF2 to the mounted RP2040 drive. From the Pi, use `pi/flash.sh` (see `pi/README.md`).
 
-The build also produces `build/andre_rp2040_controller_bench.uf2` (`BENCH_MODE=1`), for bench checks only: throttle follows the command with only the brake interlock and the comms timeout left (no calibration, sensor or fault interlocks, and no speed PID), and steering runs open loop: the commanded angle sets the step rate, from 0 at center to `BENCH_STEER_MAX_STEPS_PER_S` (2000 steps/s; it may exceed `STEPPER_MAX_HZ`) at full travel, with no sensor feedback or travel limits. The brake runs open loop the same way: the command's brake field is read as a signed `int16` (-10000 to 10000) and sets the step rate up to `BENCH_BRAKE_MAX_STEPS_PER_S`, positive toward applied, negative toward released; when commands stop it stops instead of ramping to the failsafe level. The brake high-watermark filter (below) still applies. Steering is zeroed on each clutch engage, as before; that only sets the reported angle. Telemetry status bit 14 is set while it runs. Use it only with the drive wheels off the ground and the steering motor uncoupled; never drive on it. On the Pi, `teleop-pi/bench_drive.sh` flashes it and restores the normal firmware on exit.
+The firmware is C, not C++ like the other boards, and builds four variants, so `CMakeLists.txt` defines them itself instead of using `add_board()`. It keeps `add_board()`'s rules: `-Wall -Wextra`, USB stdio, and no heap.
 
-It also produces `build/andre_rp2040_controller_calibrate.uf2` (`CALIBRATE_MODE=1`), for the Pi's `calibrate.py steering` only: throttle is always off, the brake is never driven (and doesn't ramp on a timeout), the clutches engage only when a clutch message asks (commands alone don't), and steering runs open loop like the bench build but capped at `CALIBRATE_STEER_MAX_STEPS_PER_S` (500 steps/s, about 112°/s at full command). Never drive on it.
+`teleop_board_bench` (`BENCH_MODE=1`), for bench checks only: throttle follows the command with only the brake interlock and the comms timeout left (no calibration, sensor or fault interlocks, and no speed PID), and steering runs open loop: the commanded angle sets the step rate, from 0 at center to `BENCH_STEER_MAX_STEPS_PER_S` (2000 steps/s; it may exceed `STEPPER_MAX_HZ`) at full travel, with no sensor feedback or travel limits. The brake runs open loop the same way: the drive command's brake field is read as a signed fraction (-1 to 1) and sets the step rate up to `BENCH_BRAKE_MAX_STEPS_PER_S`, positive toward applied, negative toward released; when commands stop it stops instead of ramping to the failsafe level. The brake high-watermark filter (below) still applies. Steering is zeroed on each clutch engage, as before; that only sets the reported angle. Telemetry status bit 14 is set while it runs. Use it only with the drive wheels off the ground and the steering motor uncoupled; never drive on it. On the Pi, `pi/bench_drive.sh` flashes it and restores the normal firmware on exit.
+
+`teleop_board_calibrate` (`CALIBRATE_MODE=1`), for the Pi's `calibrate.py steering` only: throttle is always off, the brake is never driven (and doesn't ramp on a timeout), the clutches engage only when a clutch message asks (commands alone don't), and steering runs open loop like the bench build but capped at `CALIBRATE_STEER_MAX_STEPS_PER_S` (500 steps/s, about 112°/s at full command). Never drive on it.
 
 ### Gamepad bench firmware (Pi or gamepad)
 
-`build/andre_rp2040_controller_gamepad.uf2` (`GAMEPAD_MODE=1`, always with `BENCH_MODE=1`) is the bench firmware driven by whatever is plugged into the RP2040's USB-C port (J11): the Pi, or a wired gamepad with no Pi. Everything the bench firmware does applies, so the same rules hold: drive wheels off the ground, motors uncoupled, never drive on it.
+`teleop_board_gamepad` (`GAMEPAD_MODE=1`, always with `BENCH_MODE=1`) is the bench firmware driven by whatever is plugged into the RP2040's USB-C port (J11): the Pi, or a wired gamepad with no Pi. Everything the bench firmware does applies, so the same rules hold: drive wheels off the ground, motors uncoupled, never drive on it.
 
 - **Port detection** (`src/usb_port.c`): an idle host port and the Pi look the same on the wire, so J11 takes turns: a USB device for 1.5 s (`USB_PORT_DEVICE_WINDOW_US`) waiting for the Pi to enumerate it, then a host for 0.5 s (`USB_PORT_HOST_WINDOW_US`) waiting for a device to attach. Whichever answers keeps the port until it's been gone for a window, so swapping the cable takes up to about 2 s to be picked up.
 - **With the Pi:** the same CDC link as the bench firmware (same USB IDs, telemetry, 1200-baud reset), so `teleop.py`, `bench.py` and `flash.sh` work as usual; telemetry reports build 3. Flashing it from the Pi and flashing back afterwards are both plain `sh flash.sh <uf2>`, with the Pi on J11.
-- **With a gamepad:** the port runs as a USB host (TinyUSB, `src/gamepad.c`), and `src/gamepad_control.c` maps the pad the way `teleop.py` does on the bench firmware, with `bench_drive.sh`'s limits. Its messages carry on from the last sequence the vehicle accepted, so it can take over from the Pi without a reboot.
+- **With a gamepad:** the port runs as a USB host (TinyUSB, `src/gamepad.c`), and `src/gamepad_control.c` maps the pad the way `teleop.py` does on the bench firmware, with `bench_drive.sh`'s limits. It can take over from the Pi without a reboot.
 
 - **Controllers:** wired Sony DualShock 4 (CUH-ZCT1/ZCT2) or DualSense / DualSense Edge. Other pads are ignored. Bluetooth isn't possible (the board has no radio).
 - **Controls:** left stick steering (open-loop rate), right trigger throttle × speed limit, right stick brake motor (up toward applied), Options arms (only with the throttle released), Circle held disarms, D-pad up/down changes the speed limit (starts at 1 mph, 1 mph steps, up to `SPEED_COMMAND_MAX_MPH`), Share/Create toggles the clutches. Either trigger or right-stick brake above 5% cuts throttle. D-pad left/right trim isn't mapped (open-loop steering doesn't use it).
@@ -31,23 +36,47 @@ It also produces `build/andre_rp2040_controller_calibrate.uf2` (`CALIBRATE_MODE=
 
 ## USB CDC Protocol
 
-All multi-byte values are little-endian. Each CDC stream frame is:
+The framing is the same as the merceves board's (`elec/src/merceves`): each frame is [COBS](https://en.wikipedia.org/wiki/Consistent_Overhead_Byte_Stuffing)-encoded and ends in one `0x00` byte, so a dropped byte loses only that frame. Decoded, a frame is `[type u8][payload]`. Multi-byte values are little-endian, floats are IEEE-754 `f32`, and units are SI (degrees for angles). There is no checksum: USB CRC-checks every packet and resends bad ones, and every type has a fixed length, so a frame that lost or gained bytes is dropped. The code is `src/protocol.c`, with a host test in `tests/protocol_test.c`:
 
-| Offset | Size | Field |
-| --- | ---: | --- |
-| 0 | 2 | Magic `A5 5A` |
-| 2 | 1 | Version, currently `3` |
-| 3 | 1 | Type: command `1`, telemetry `2`, failsafe request `3`, clutch `4` (bench and calibration firmware only), steering trim `5` |
-| 4 | 1 | Payload byte length |
-| 5 | 2 | Sequence number |
-| 7 | N | Payload |
-| 7 + N | 4 | CRC-32/IEEE over bytes 2 through 6 + payload |
+```sh
+cc -std=c11 -Wall -Wextra -Werror -Isrc tests/protocol_test.c src/protocol.c -o /tmp/protocol_test && /tmp/protocol_test
+```
 
-Command payload (type 1, 6 bytes): signed `int16` steering-wheel angle in centidegrees, unsigned `uint16` target speed in centi-miles-per-hour, then unsigned `uint16` brake target in hundredths of a percent (0 released, 10000 fully applied; signed in the bench firmware, see above). Failsafe request payload (type 3, 1 byte): `uint8` reason, currently `1` for operator controller lost; the firmware treats every reason the same. Clutch payload (type 4, 1 byte): `uint8` `0` release, `1` engage; only the bench and calibration firmware act on it (the vehicle firmware ignores it). It applies once a command has been received and doesn't keep the link alive. In the bench firmware the first command engages the clutches and this can release them; in the calibration firmware they engage only when this asks. Steering trim payload (type 5, 2 bytes): signed `int16` step in centidegrees, positive = left; each message moves steering 0° (and the travel limits with it) by that step, once, so the wheels follow it. The total is capped at ±`STEER_TRIM_MAX_DEG` (10°) and cleared on reset (bench and calibration firmware: whenever steering is zeroed, each clutch engage; before zeroing it is ignored). It doesn't keep the link alive. Commands, failsafe requests, clutch and trim messages share one sequence counter.
+The same messages are decoded by `pi/protocol.py` and by the Zenoh node in `auto/teleop_board`. Protocol version 4; version 3 (an `A5 5A` header, sequence numbers, CRC-32 and fixed-point fields) is gone.
 
-Send a message periodically; the link expires 500 ms after the last one. Both clutches are released at power-up and engage on the first valid message; after that they stay engaged until reset. The firmware enters **failsafe** when the link expires or while the host sends failsafe requests: throttle ramps to zero (`SPEED_ACCEL_MAX_MPH_PER_S`) and steering holds its position. If the vehicle may be moving (a wheel above `FAILSAFE_MOVING_RPM`, or throttle on within `FAILSAFE_THROTTLE_RECENT_US`), the brake target ramps from its current value to 100% over 1 s (`BRAKE_FAILSAFE_PERCENT`, `BRAKE_FAILSAFE_RAMP_US`) and status bit 5 (failsafe braking) is set; otherwise the brake stays at its last commanded level until a wheel starts turning. Normal control resumes with the next command. A brake target above 5% forces throttle to zero.
+Host to board:
 
-Telemetry is sent at 5 Hz (type 2, 22 bytes): signed steering angle in centidegrees; measured brake in hundredths of a percent (below 0 reads as 0); front-left, front-right, back-right, and back-left RPM as unsigned integer RPM; throttle duty in hundredths of a percent; a `uint16` status bitfield; then the raw steering and brake sensor voltages in millivolts; then a `uint16` firmware build (`FIRMWARE_BUILD`: `0` vehicle, `1` bench, `2` calibration). The steering angle is reported unclamped. The Pi also accepts the 20-byte telemetry of firmware from before the build field.
+| Type | Name | Payload |
+| ---: | --- | --- |
+| `0x01` | Drive | `f32` steering angle, degrees, + = left; `f32` speed, m/s (no reverse: below 0 reads as 0); `f32` brake, 0 released to 1 fully applied (`BRAKE_FULL_V`); the bench firmware reads it as a signed open-loop rate, -1 to 1. 12 bytes |
+| `0x03` | Failsafe request | `u8` reason: `1` operator controller lost (Pi), `2` control commands stale (Zenoh node). The firmware treats every reason the same. 1 byte |
+| `0x04` | Clutch | `u8` `0` release, `1` engage. Bench and calibration firmware only (the vehicle firmware ignores it). 1 byte |
+| `0x05` | Steering trim | `f32` step, degrees, + = left. 4 bytes |
+
+A drive command with a non-finite field is dropped whole. Steering and speed are clamped to the calibrated travel and `SPEED_COMMAND_MAX_MPH`. A clutch message applies once a command has been received and doesn't keep the link alive. In the bench firmware the first command engages the clutches and this can release them; in the calibration firmware they engage only when this asks. Each steering trim message moves steering 0° (and the travel limits with it) by its step, once, so the wheels follow it. The total is capped at ±`STEER_TRIM_MAX_DEG` (10°) and cleared on reset (bench and calibration firmware: whenever steering is zeroed, each clutch engage; before zeroing it is ignored). It doesn't keep the link alive.
+
+Send a drive or failsafe message periodically; the link expires 500 ms after the last one. Both clutches are released at power-up and engage on the first valid drive or failsafe message; after that they stay engaged until reset. The firmware enters **failsafe** when the link expires or while the host sends failsafe requests: throttle ramps to zero (`SPEED_ACCEL_MAX_MPH_PER_S`) and steering holds its position. If the vehicle may be moving (a wheel above `FAILSAFE_MOVING_RPM`, or throttle on within `FAILSAFE_THROTTLE_RECENT_US`), the brake target ramps from its current value to 100% over 1 s (`BRAKE_FAILSAFE_PERCENT`, `BRAKE_FAILSAFE_RAMP_US`) and status bit 5 (failsafe braking) is set; otherwise the brake stays at its last commanded level until a wheel starts turning. Normal control resumes with the next command. A brake target above 5% forces throttle to zero.
+
+Board to host: telemetry (type `0x02`) at 20 Hz (`TELEMETRY_HZ`), 48 bytes. Offsets are into the payload, after the type byte:
+
+| Offset | Type | Field |
+| ---: | --- | --- |
+| 0 | `f32` | Steering angle, degrees, + = left, unclamped |
+| 4 | `f32` | Measured brake, 0 released to 1 fully applied (can read slightly below 0) |
+| 8 | `f32` | Front-left wheel, rot/s |
+| 12 | `f32` | Front-right wheel, rot/s |
+| 16 | `f32` | Back-right wheel, rot/s |
+| 20 | `f32` | Back-left wheel, rot/s |
+| 24 | `f32` | Speed, m/s: the average of the back wheels |
+| 28 | `f32` | Throttle duty, 0 to 1 |
+| 32 | `u16` | Status bitfield (below) |
+| 34 | `f32` | Steering sensor, volts |
+| 38 | `f32` | Brake sensor, volts |
+| 42 | `i32` | Brake motor steps past where the clutches engaged, + = applying |
+| 46 | `u8` | Firmware build (`FIRMWARE_BUILD`): `0` vehicle, `1` bench, `2` calibration, `3` gamepad |
+| 47 | `u8` | Protocol version, `4` |
+
+The wheel sensors don't sense direction, so wheel speeds and speed are never negative. If the host isn't reading, telemetry is dropped after 1 ms (`PICO_STDIO_USB_STDOUT_TIMEOUT_US`) instead of stalling the control loop.
 
 | Status bit | Meaning |
 | ---: | --- |
@@ -67,8 +96,6 @@ Telemetry is sent at 5 Hz (type 2, 22 bytes): signed steering angle in centidegr
 | 13 | Failsafe requested by the host (latest message was type 3) |
 | 14 | Bench firmware (`BENCH_MODE`): throttle interlocks off, steering and brake open loop, clutch messages honored |
 | 15 | Clutches engaged (outputs driven to engage) |
-
-The USB CDC link handles USB packet error detection and retry. The application frame adds stream resynchronization and CRC validation. Invalid frames are discarded.
 
 ## Hardware Defaults To Verify
 
@@ -102,7 +129,7 @@ A faulted steering axis stays held by its clutch. A faulted brake can't push unt
 Every value to measure is in the **CALIBRATION** block at the top of `src/config.h`. `STEER_CALIBRATED` starts at `0`; while it is, the steering stepper never moves, so placeholder values cannot drive the wheel into a stop, and throttle stays at zero. The brake has no voltages to measure: 0% is the rest reading taken when the clutches engage and 100% is `BRAKE_SENSOR_V_HARD_MAX` (see Brake scale above).
 
 1. Brake: set `BRAKE_TRAVEL_DEG` to the stepper output-shaft rotation from the pedal at rest to the furthest it may ever be pushed, short of the mechanical stop. It is the push cap, the only limit if the brake sensor fails stuck. Confirm the microstep, full-step and brake gear-ratio values in the same block, since the cap is counted in steps.
-2. Steering: every build takes the wheels as straight ahead when the clutches engage (`STEER_AUTO_ZERO`: the first reading that holds steady for `STEER_ZERO_SETTLE_US`), because the motor-side sensor's voltage shifts when the clutch re-engages. Point the wheels straight before the first command. `STEER_SENSOR_V_CENTER` is kept for reference only. The fixed values are the scale (`STEER_SENSOR_V_PER_DEG`, signed; the steering "degrees" are just sensor volts divided by it) and the window, `STEER_LIMIT_V` (0.7 V): the sensor may read at most that far either side of its straight-ahead reading. The sensor is absolute and wraps around through the dead band at the ends of its range (below 0.1 V or above 3.2 V, read as disconnected), so steering only zeroes while straight ahead reads between `STEER_ZERO_V_MIN` and `STEER_ZERO_V_MAX` (0.8 to 2.5 V: the window's edges stay within 0.1 to 3.2 V); otherwise it stays unzeroed with throttle blocked, and teleop says so. Move the motor-side reading into range with the clutch released (bench drive) and engage again. Measure them with `python3 calibrate.py steering` on the calibration firmware (`sh flash.sh ~/andre_rp2040_controller_calibrate.uf2`): it releases the clutches, you point the wheels straight, it engages them and records the center, then jog with the arrow keys to the furthest point to allow on each side and back to straight. Stop short of the hard stops; the clutch slips there before the motor stalls, which the motor-side sensor can't see. It prints the values for `config.h` and the Pi's `protocol.py`. If the wheels weren't quite straight when the clutches engaged, trim it (D-pad). The position loop is PD (`STEER_PID_KP`, `STEER_PID_KD`) with the step rate's growth capped by `STEER_ACCEL_MAX_STEPS_PER_S2`; slowing and stopping are immediate.
+2. Steering: every build takes the wheels as straight ahead when the clutches engage (`STEER_AUTO_ZERO`: the first reading that holds steady for `STEER_ZERO_SETTLE_US`), because the motor-side sensor's voltage shifts when the clutch re-engages. Point the wheels straight before the first command. `STEER_SENSOR_V_CENTER` is kept for reference only. The fixed values are the scale (`STEER_SENSOR_V_PER_DEG`, signed; the steering "degrees" are just sensor volts divided by it) and the window, `STEER_LIMIT_V` (0.7 V): the sensor may read at most that far either side of its straight-ahead reading. The sensor is absolute and wraps around through the dead band at the ends of its range (below 0.1 V or above 3.2 V, read as disconnected), so steering only zeroes while straight ahead reads between `STEER_ZERO_V_MIN` and `STEER_ZERO_V_MAX` (0.8 to 2.5 V: the window's edges stay within 0.1 to 3.2 V); otherwise it stays unzeroed with throttle blocked, and teleop says so. Move the motor-side reading into range with the clutch released (bench drive) and engage again. Measure them with `python3 calibrate.py steering` on the calibration firmware (`sh flash.sh ~/teleop_board_calibrate.uf2`): it releases the clutches, you point the wheels straight, it engages them and records the center, then jog with the arrow keys to the furthest point to allow on each side and back to straight. Stop short of the hard stops; the clutch slips there before the motor stalls, which the motor-side sensor can't see. It prints the values for `config.h` and the Pi's `protocol.py`. If the wheels weren't quite straight when the clutches engaged, trim it (D-pad). The position loop is PD (`STEER_PID_KP`, `STEER_PID_KD`) with the step rate's growth capped by `STEER_ACCEL_MAX_STEPS_PER_S2`; slowing and stopping are immediate.
 3. The brake pressure reading must rise as the brake is applied (the filter and auto-calibration look for a rising voltage).
 4. Lower `STEPPER_MAX_HZ` (e.g. to 300), set `STEER_CALIBRATED` to `1`, rebuild, and command small moves. If the steering heads away from its target it will stop with a no-progress or overtravel fault; flip `STEER_STEP_SIGN`, reset, and try again. For the brake, command a small brake level: if the pedal moves away from applied, or the motor runs with no pressure rise, it stops with a no-progress (bit 9) or overtravel (bit 8) fault; flip `BRAKE_STEP_SIGN`, reset, and try again. On the bench firmware, right stick up should apply the brake.
 5. Check that full brake travel (`BRAKE_STEPS_PER_DEG * BRAKE_TRAVEL_DEG` steps) fits within `STEPPER_MAX_HZ * 1 s`, or the failsafe ramp will take longer than 1 s. Then restore `STEPPER_MAX_HZ`.

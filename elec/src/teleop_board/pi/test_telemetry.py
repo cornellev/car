@@ -12,18 +12,23 @@ except ImportError:  # pyserial missing; link.py imports it
 @unittest.skipIf(telemetry is None, "pyserial not installed")
 class TelemetryOutputTest(unittest.TestCase):
     def sample(self, status: int) -> protocol.Telemetry:
-        return protocol.Telemetry(sequence=12, steering_deg=-4.5, brake_percent=25.0,
-                                  rpm_front_left=0, rpm_front_right=0, rpm_back_right=31,
-                                  rpm_back_left=30, throttle_percent=0.0, status=status,
-                                  steering_volts=1.183, brake_volts=0.832)
+        return protocol.Telemetry(steering_deg=-4.5, brake_fraction=0.25,
+                                  wheel_front_left=0.0, wheel_front_right=0.0,
+                                  wheel_back_right=0.5, wheel_back_left=0.25,
+                                  speed_mps=0.4, throttle_fraction=0.0, status=status,
+                                  steering_volts=1.183, brake_volts=0.832, brake_steps=1200)
 
     def test_json_has_every_field(self):
         status = (protocol.STATUS_COMMAND_ACTIVE | protocol.STATUS_STEER_SENSOR_OK
                   | protocol.STATUS_BRAKE_SENSOR_OK | protocol.STATUS_BRAKE_UNCALIBRATED)
         data = json.loads(json.dumps(telemetry.telemetry_dict(self.sample(status))))
         self.assertEqual(data["steering_deg"], -4.5)
-        self.assertEqual(data["rpm"], {"front_left": 0, "front_right": 0,
-                                       "back_left": 30, "back_right": 31})
+        self.assertEqual(data["wheel_rot_per_s"], {"front_left": 0.0, "front_right": 0.0,
+                                                   "back_left": 0.25, "back_right": 0.5})
+        self.assertEqual(data["brake_fraction"], 0.25)
+        self.assertEqual(data["speed_mps"], 0.4)
+        self.assertEqual(data["brake_steps"], 1200)
+        self.assertNotIn("sequence", data)
         self.assertTrue(data["command_active"])
         self.assertTrue(data["steer_calibrated"])
         self.assertFalse(data["brake_calibrated"])
@@ -32,8 +37,9 @@ class TelemetryOutputTest(unittest.TestCase):
     def test_line_shows_values_and_flags(self):
         line = telemetry.format_line(self.sample(protocol.STATUS_BRAKE_SENSOR_OK))
         self.assertIn("steer   -4.5°", line)
-        self.assertIn("brake  25.0%", line)
-        self.assertIn("BL   30 BR   31", line)
+        self.assertIn("brake  25.0% (0.832 V, +1200 steps)", line)
+        self.assertIn("speed  0.9 mph", line)
+        self.assertIn("BL   15 BR   30", line)  # rpm from rot/s
         self.assertIn("STEER-SENSOR-FAULT", line)
         self.assertNotIn("BENCH-MODE", line)
 

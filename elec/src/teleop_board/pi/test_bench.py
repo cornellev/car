@@ -8,12 +8,13 @@ except ImportError:  # pyserial missing; link.py imports it
     bench = None
 
 
-def telemetry(steering_deg=0.0, steering_volts=1.2, brake_percent=0.0, brake_volts=0.5,
-              rpm_back_left=0, rpm_back_right=0) -> protocol.Telemetry:
-    return protocol.Telemetry(sequence=1, steering_deg=steering_deg,
-                              brake_percent=brake_percent, rpm_front_left=0,
-                              rpm_front_right=0, rpm_back_right=rpm_back_right,
-                              rpm_back_left=rpm_back_left, throttle_percent=0.0, status=0,
+def telemetry(steering_deg=0.0, steering_volts=1.2, brake_fraction=0.0, brake_volts=0.5,
+              wheel_back_left=0.0, wheel_back_right=0.0) -> protocol.Telemetry:
+    return protocol.Telemetry(steering_deg=steering_deg, brake_fraction=brake_fraction,
+                              wheel_front_left=0.0, wheel_front_right=0.0,
+                              wheel_back_right=wheel_back_right,
+                              wheel_back_left=wheel_back_left, speed_mps=0.0,
+                              throttle_fraction=0.0, status=0,
                               steering_volts=steering_volts, brake_volts=brake_volts)
 
 
@@ -58,8 +59,8 @@ class SteeringProblemTest(unittest.TestCase):
 class SummarizeTest(unittest.TestCase):
     def test_one_line_per_bucket_with_ranges(self):
         rows = [(0.1, telemetry(steering_volts=1.0, brake_volts=0.5)),
-                (0.6, telemetry(steering_volts=1.2, brake_volts=0.7, rpm_back_left=30)),
-                (1.2, telemetry(steering_volts=1.5, rpm_back_right=40))]
+                (0.6, telemetry(steering_volts=1.2, brake_volts=0.7, wheel_back_left=0.5)),
+                (1.2, telemetry(steering_volts=1.5, wheel_back_right=40 / 60))]
         lines = bench.summarize(rows)
         self.assertEqual(len(lines), 2)
         self.assertIn("1.100 V [1.000..1.200]", lines[0])

@@ -6,8 +6,8 @@
 // GAMEPAD_MODE only: the RP2040's one USB port (J11) serves the Pi or a
 // gamepad, whichever is plugged in. See usb_port.c.
 typedef enum {
-	USB_PORT_DEVICE,  // CDC to the Pi, as on the bench firmware
-	USB_PORT_HOST,    // a gamepad (src/gamepad.c)
+    USB_PORT_DEVICE,  // CDC to the Pi, as on the bench firmware
+    USB_PORT_HOST,    // a gamepad (src/gamepad.c)
 } usb_port_role_t;
 
 // Starts as a device. Call before stdio_init_all().

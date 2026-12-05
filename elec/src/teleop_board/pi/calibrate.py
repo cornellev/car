@@ -2,7 +2,7 @@
 """Guided steering sensor calibration.
 
     python3 calibrate.py steering       # calibration firmware; jog with the arrow keys
-    python3 calibrate.py steering --write ../teleop_board_firmware/src/config.h
+    python3 calibrate.py steering --write ../src/config.h   # from pi/ in the monorepo
 
 The brake needs no calibration run: the vehicle firmware takes the rest
 reading as 0% and BRAKE_SENSOR_V_HARD_MAX as 100% when the clutches engage.
@@ -13,16 +13,16 @@ ahead when the clutches engage) and
 how far each side may turn from it. The sensor is on the motor side of the
 clutch, so its voltage straight ahead can shift when the clutch re-engages:
 re-run this if straight ahead has drifted. Needs the calibration firmware
-(sh flash.sh ~/andre_rp2040_controller_calibrate.uf2): no throttle, brake held,
+(sh flash.sh ~/teleop_board_calibrate.uf2): no throttle, brake held,
 and the clutches engage only when this asks. It releases them, you point the
 wheels straight, press Enter to engage, then jog with the arrow keys to the
 furthest point to allow on each side, short of the hard stop. Never jog into
 the stop: the clutch slips there and the reading stops meaning anything. Run
 it again any time; it releases the clutches itself.
 
-It prints lines for the firmware's src/config.h and the mirror in
-protocol.py. --write sets them in that config.h (comments kept) and in the
-protocol.py next to this script. STEER_CALIBRATED and the step sign are left
+It prints lines for the firmware's src/config.h (../src/config.h from this
+folder in the monorepo) and the mirror in protocol.py. --write sets them in
+that config.h (comments kept) and in the protocol.py next to this script. STEER_CALIBRATED and the step sign are left
 to you. Don't run this alongside
 teleop.py, telemetry.py or bench.py; they share the serial port.
 """
@@ -42,7 +42,7 @@ import protocol
 from link import VehicleLink, find_port
 
 FRESH_S = 0.5          # telemetry older than this is ignored
-SAMPLE_S = 1.5         # averaging window per point (about 7 telemetry frames)
+SAMPLE_S = 1.5         # averaging window per point (about 30 telemetry frames at 20 Hz)
 STEADY_V = 0.02        # spread above this while sampling means it was moving
 MIN_STEER_DEG = 5.0    # steering: each limit must be at least this far from 0
 RETURN_WARN_DEG = 3.0  # steering: straight ahead again should read about 0
@@ -176,8 +176,8 @@ def average(link: VehicleLink, volts: Callable[[protocol.Telemetry], float],
     end = time.monotonic() + SAMPLE_S
     while time.monotonic() < end:
         telemetry = fresh(link)
-        if telemetry is not None and telemetry.sequence != last:
-            last = telemetry.sequence
+        if telemetry is not None and telemetry is not last:
+            last = telemetry
             samples.append(volts(telemetry))
         tick()
         time.sleep(0.02)
@@ -234,7 +234,7 @@ def run_steering(port: str, v_per_deg: float) -> Optional[SteeringResult]:
         telemetry = wait_ready(link)
     if not telemetry.calibration_firmware:
         raise RuntimeError("needs the calibration firmware: "
-                           "sh flash.sh ~/andre_rp2040_controller_calibrate.uf2 "
+                           "sh flash.sh ~/teleop_board_calibrate.uf2 "
                            "(sh flash.sh restores the vehicle firmware afterwards).")
     if telemetry.clutches_engaged:
         print("The clutches are engaged. Continuing releases them: the steering wheel "
@@ -381,7 +381,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("axis", choices=("steering",))
     parser.add_argument("--port", help="serial device (default: auto-detect, else /dev/ttyACM0)")
     parser.add_argument("--write", metavar="CONFIG_H",
-                        help="set the values in the firmware's src/config.h (and in "
+                        help="set the values in the firmware's src/config.h, which is "
+                             "../src/config.h from this folder in the monorepo (and in "
                              "the protocol.py next to this script)")
     parser.add_argument("--v-per-deg", type=float, default=protocol.STEER_SENSOR_V_PER_DEG,
                         help="steering sensor volts per degree (default: protocol.py's "

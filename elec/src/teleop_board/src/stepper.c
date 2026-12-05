@@ -3,8 +3,8 @@
 #include "config.h"
 #include "hal.h"
 
-static const uint step_pins[STEPPER_COUNT] = {PIN_STEER_PULSE, PIN_BRAKE_PULSE};
-static const uint dir_pins[STEPPER_COUNT] = {PIN_STEER_DIR, PIN_BRAKE_DIR};
+static const uint step_pins[STEPPER_COUNT]   = {PIN_STEER_PULSE, PIN_BRAKE_PULSE};
+static const uint dir_pins[STEPPER_COUNT]    = {PIN_STEER_DIR, PIN_BRAKE_DIR};
 static const uint enable_pins[STEPPER_COUNT] = {PIN_STEER_ENABLE, PIN_BRAKE_ENABLE};
 
 void stepper_init(void) {

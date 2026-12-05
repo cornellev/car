@@ -1,8 +1,9 @@
 # Teleop Pi
 
-Keyboard teleoperation client for the RP2040 vehicle controller
-(`Andre_Code_For_Thoma`). Speaks the USB CDC protocol described in that
-project's README.
+Keyboard and gamepad teleoperation client for the teleop board, the RP2040
+vehicle controller whose firmware is the folder above this one
+(`elec/src/teleop_board`). Speaks its USB CDC protocol, version 4 (see
+[Protocol](#protocol)).
 
 ## Setup (Raspberry Pi OS)
 
@@ -15,10 +16,14 @@ If it adds you to a group, log out and back in before using the serial port.
 
 ## Flashing the RP2040 from the Pi
 
-Copy the UF2 over (`scp build/andre_rp2040_controller.uf2 cev@<pi>:~/`), then:
+The firmware builds to `elec/build/src/<variant>/<variant>.uf2`, one per
+variant: `teleop_board` (vehicle), `teleop_board_bench`,
+`teleop_board_calibrate` and `teleop_board_gamepad`. Copy them to the Pi's
+home directory (`deploy_pi.ps1 -Firmware`, or
+`scp elec/build/src/teleop_board/teleop_board.uf2 cev@<pi>:~/`), then:
 
 ```sh
-sh flash.sh            # or: sh flash.sh path/to/firmware.uf2
+sh flash.sh            # ~/teleop_board.uf2; or: sh flash.sh path/to/firmware.uf2
 ```
 
 It reboots the RP2040 into BOOTSEL over USB, copies the file and waits for it
@@ -27,8 +32,8 @@ to restart. Rebooting releases both clutches.
 The gamepad bench firmware flashes and flashes back the same way:
 
 ```sh
-sh flash.sh ~/andre_rp2040_controller_gamepad.uf2   # then swap J11 to the controller
-sh flash.sh                                         # J11 back on the Pi: normal firmware
+sh flash.sh ~/teleop_board_gamepad.uf2   # then swap J11 to the controller
+sh flash.sh                              # J11 back on the Pi: normal firmware
 ```
 
 It looks for the Pi and a controller in turn, so with the Pi on J11 it comes up
@@ -48,14 +53,15 @@ python3 bench.py steer --delta 5       # steer 5 deg left of where it is, then b
 ### Bench-only drive (interlocks off)
 
 To check the throttle output with a multimeter and watch the steering motor
-turn before the brake and steering are mechanically complete, copy both UF2s
-from the firmware `build/` folder to `~` and run:
+turn before the brake and steering are mechanically complete, copy
+`teleop_board.uf2` and `teleop_board_bench.uf2` to `~` (or run it from the
+monorepo, where it finds them in `elec/build/src/`) and run:
 
 ```sh
 sh bench_drive.sh      # asks you to type BENCH, then starts teleop.py
 ```
 
-It flashes `andre_rp2040_controller_bench.uf2`: throttle ignores calibration,
+It flashes `teleop_board_bench.uf2`: throttle ignores calibration,
 sensor and fault interlocks (brake above 5% and the comms timeout still cut
 it), and the steering motor runs open loop: stick deflection sets its speed and
 direction, up to `BENCH_STEER_MAX_STEPS_PER_S` (2000 steps/s, set in the
@@ -107,8 +113,8 @@ To watch telemetry live over SSH (listen-only, like `ros2 topic echo`; don't
 run it alongside `teleop.py`):
 
 ```sh
-python3 telemetry.py          # one readable line per message
-python3 telemetry.py --json   # JSON lines, e.g. | tee run.jsonl
+python3 telemetry.py          # one readable line per message (20 Hz)
+python3 telemetry.py --json   # JSON lines in the wire's SI units, e.g. | tee run.jsonl
 python3 telemetry.py --hz     # message rate only
 ```
 
@@ -133,13 +139,13 @@ until then.
 
 It prompts for each position, averages the reading once you press Enter
 (rejecting it if the reading moved or looks disconnected), checks the set makes
-sense, and prints the lines for `src/config.h` and `protocol.py`. Run on the
-PC with the firmware source alongside,
-`--write ..\teleop_board_firmware\src\config.h` sets them in place. It doesn't
-set `STEER_CALIBRATED` or the step sign.
+sense, and prints the lines for `src/config.h` and `protocol.py`. Run from
+this folder in the monorepo, `--write ../src/config.h` sets them in place
+(and in this folder's `protocol.py`). It doesn't set `STEER_CALIBRATED` or
+the step sign.
 
 - `steering` needs the calibration firmware
-  (`sh flash.sh ~/andre_rp2040_controller_calibrate.uf2`): no throttle, brake
+  (`sh flash.sh ~/teleop_board_calibrate.uf2`): no throttle, brake
   never driven, and the clutches engage only when the script asks. It runs on
   the keyboard of whatever terminal it's in (not the game controller), so use
   one where you can see the wheels. It releases the clutches (asking first if
@@ -215,16 +221,63 @@ speed 0 and full brake, Q quits.
 
 - The port is opened at 115200 with DTR asserted. Never open it at 1200 baud:
   that reboots the RP2040 into BOOTSEL.
-- The firmware ignores commands whose sequence number isn't newer than the last
-  one it accepted, and remembers that across client restarts. The client detects
-  this from the telemetry "command active" bit and jumps its sequence forward
-  (shown as `seq resyncs`), recovering within about 3 s.
+- Firmware older than protocol version 4 isn't understood: its frames show up
+  as `bad` or `ignored` in teleop's counters and no telemetry arrives
+  (`telemetry.py` says so while waiting). Reflash it.
+
+## Protocol
+
+Version 4, the same framing as the merceves board. Each frame is
+COBS-encoded and ends in one `0x00` byte; decoded it is `[type u8][payload]`.
+Multi-byte values are little-endian and floats are IEEE-754 `f32`. There is
+no checksum, sequence number or header: USB checks every packet, and each type
+has a fixed payload length, so a frame of any other length is ignored. A run
+longer than the longest frame (51 bytes with its `0x00`) or one that doesn't
+decode is dropped. Example: type `0x01` with `f32` -0.5, `f32` 0.25 encodes to
+`02 01 01 01 02 bf 01 03 80 3e 00`.
+
+Pi to board:
+
+| Type | Name | Payload |
+| --- | --- | --- |
+| `0x01` | DRIVE | 12 bytes: `f32` steering angle, degrees, + = left; `f32` speed, m/s, ≥ 0 (no reverse); `f32` brake, fraction 0..1 of full (bench firmware: signed -1..1 open-loop motor rate, negative toward released). Non-finite values make the firmware drop the frame |
+| `0x03` | FAILSAFE | 1 byte: `u8` reason, 1 = operator controller lost. Same braking as a timeout, but keeps the link alive |
+| `0x04` | CLUTCH | 1 byte: `u8` 0 release, 1 engage. Bench and calibration firmware only; doesn't keep the link alive |
+| `0x05` | STEER_TRIM | 4 bytes: `f32` step in degrees, + = left, applied once. Doesn't keep the link alive |
+
+Any DRIVE or FAILSAFE keeps the link alive; after 500 ms without one the
+firmware goes to failsafe. The scripts work in mph and percent and convert at
+`protocol.encode_command()`.
+
+Board to Pi: TELEMETRY (`0x02`) at 20 Hz, 48 bytes. Offsets are within the
+payload, after the type byte:
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 0 | `f32` | steering angle, degrees, + = left (unclamped) |
+| 4 | `f32` | measured brake, fraction 0..1 of full (can read slightly below 0) |
+| 8, 12, 16, 20 | `f32` | wheel speed, rot/s: front left, front right, back right, back left (magnitudes) |
+| 24 | `f32` | vehicle speed, m/s (rear-wheel average) |
+| 28 | `f32` | throttle PWM duty, fraction 0..1 |
+| 32 | `u16` | status bits (`STATUS_*` in `protocol.py`) |
+| 34 | `f32` | steering sensor, volts |
+| 38 | `f32` | brake sensor, volts |
+| 42 | `i32` | brake motor steps past where the clutches engaged (+ = applying) |
+| 46 | `u8` | firmware build: 0 vehicle, 1 bench, 2 calibrate, 3 gamepad |
+| 47 | `u8` | protocol version (4) |
+
+The screens show the brake and throttle in %, the speed in mph and the
+wheels in rpm; `telemetry.py --json` and the telemetry in `teleop.py --log` keep the wire's
+units.
 
 ## Tests
 
 ```sh
-python3 -m unittest -v test_protocol test_controls test_telemetry test_bench test_calibrate
+python3 -m unittest -v
 ```
+
+Tests that import `link.py` skip without pyserial. `test_calibrate` also
+checks `--write` against `../src/config.h` when the firmware is alongside.
 
 ## Running on Windows
 
@@ -244,7 +297,7 @@ PlayStation and Switch Pro controllers need Steam Input or DS4Windows.
 
 The shell scripts have PowerShell versions (run with
 `powershell -ExecutionPolicy Bypass -File <script>` if scripts are blocked).
-They use the UF2s in `..\teleop_board_firmware\build\` by default:
+They use the UF2s in the monorepo's `elec\build\src\<variant>\` by default:
 
 ```powershell
 .\flash.ps1                 # or: .\flash.ps1 -Uf2 path\to\firmware.uf2

@@ -3,7 +3,7 @@
 
 typedef enum {
     STEPPER_STEERING = 0,
-    STEPPER_BRAKE = 1,
+    STEPPER_BRAKE    = 1,
 } stepper_axis_t;
 
 void stepper_init(void);

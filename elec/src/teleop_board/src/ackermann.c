@@ -26,39 +26,33 @@ One worry is the amount of float computations since RP2040 has no FPU
 #include <math.h>
 
 //Conversion constant
-#define DEG_TO_RAD  (3.14159265358979f / 180.0f)
+#define DEG_TO_RAD (3.14159265358979f / 180.0f)
 
 //Claude recommended I have a minimum beyond which it is considered as going straight
 
-#define TAN_EPS     1.0e-4f
+#define TAN_EPS 1.0e-4f
 
-float rpm_to_mps(float rpm) {
-    return (rpm / 60.0f) * WHEEL_CIRCUM_M;
-}
+float rpm_to_mps(float rpm) { return (rpm / 60.0f) * WHEEL_CIRCUM_M; }
 
 float radius_from_angle(float steer_deg) {
     const float t = tanf(steer_deg * DEG_TO_RAD);
     if (fabsf(t) < TAN_EPS) {
-        return (steer_deg < 0.0f) ? -ACKERMANN_R_STRAIGHT:ACKERMANN_R_STRAIGHT;
+        return (steer_deg < 0.0f) ? -ACKERMANN_R_STRAIGHT : ACKERMANN_R_STRAIGHT;
     }
     return WHEELBASE_M / t;
 }
 
-float curvature_from_angle(float steer_deg) {
-    return tanf(steer_deg * DEG_TO_RAD) / WHEELBASE_M;
-}
+float curvature_from_angle(float steer_deg) { return tanf(steer_deg * DEG_TO_RAD) / WHEELBASE_M; }
 
 //NGL, Yaw is fully CLaude's here
 float yaw_rate(float steer_deg, float speed_mps) {
     return speed_mps * curvature_from_angle(steer_deg);
 }
 
-float mps_to_rpm(float mps) {
-    return (mps / WHEEL_CIRCUM_M) * 60.0f;
-}
+float mps_to_rpm(float mps) { return (mps / WHEEL_CIRCUM_M) * 60.0f; }
 
 wheel_speeds_t ack_wheel_speeds(float steer_deg, float speed_mps) {
-    const float k = (TRACK_WIDTH_M * tanf(steer_deg * DEG_TO_RAD))/ (2.0f * WHEELBASE_M);
+    const float k = (TRACK_WIDTH_M * tanf(steer_deg * DEG_TO_RAD)) / (2.0f * WHEELBASE_M);
     wheel_speeds_t w;
     //This is non-actionable so just for data I gues ssince both wheels share one steering/input and only one PWM channel
     w.rear_left_mps  = speed_mps * (1.0f - k);

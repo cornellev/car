@@ -7,9 +7,9 @@
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
 #include "hardware/pwm.h"
-#include "pico/stdlib.h"
 #include "pico/stdio.h"
 #include "pico/stdio_usb.h"
+#include "pico/stdlib.h"
 #if GAMEPAD_MODE
 #include "usb_port.h"
 #endif
@@ -33,12 +33,12 @@ void hal_init(void) {
     adc_gpio_init(PIN_ADC_BRAKE);
     adc_gpio_init(PIN_ADC_STEER);
 
-    const uint throttle_slice = pwm_gpio_to_slice_num(PIN_PWM_BACK_LEFT);
-    const uint throttle_channel_left = pwm_gpio_to_channel(PIN_PWM_BACK_LEFT);
+    const uint throttle_slice         = pwm_gpio_to_slice_num(PIN_PWM_BACK_LEFT);
+    const uint throttle_channel_left  = pwm_gpio_to_channel(PIN_PWM_BACK_LEFT);
     const uint throttle_channel_right = pwm_gpio_to_channel(PIN_PWM_BACK_RIGHT);
-    const uint32_t wrap = (clock_get_hz(clk_sys) / PWM_FREQ_HZ) - 1u;
-    throttle_wrap = (uint16_t)wrap;
-    pwm_config throttle_config = pwm_get_default_config();
+    const uint32_t wrap               = (clock_get_hz(clk_sys) / PWM_FREQ_HZ) - 1u;
+    throttle_wrap                     = (uint16_t)wrap;
+    pwm_config throttle_config        = pwm_get_default_config();
     pwm_config_set_clkdiv(&throttle_config, 1.0f);
     pwm_config_set_wrap(&throttle_config, throttle_wrap);
 
@@ -53,9 +53,7 @@ void hal_init(void) {
     gpio_output(PIN_LED, false);
 }
 
-void hal_led_set(bool on) {
-    gpio_put(PIN_LED, on);
-}
+void hal_led_set(bool on) { gpio_put(PIN_LED, on); }
 
 void hal_clutches_set(bool engaged) {
     const bool level = engaged == (CLUTCH_ENGAGED_LEVEL != 0u);
@@ -63,13 +61,9 @@ void hal_clutches_set(bool engaged) {
     gpio_put(PIN_CLUTCH_BRAKE, level);
 }
 
-uint32_t hal_time_us(void) {
-    return time_us_32();
-}
+uint32_t hal_time_us(void) { return time_us_32(); }
 
-void hal_sleep_us(uint32_t duration_us) {
-    sleep_us(duration_us);
-}
+void hal_sleep_us(uint32_t duration_us) { sleep_us(duration_us); }
 
 float hal_adc_voltage(uint input_pin, uint input_channel) {
     (void)input_pin;
@@ -86,7 +80,7 @@ void hal_throttle_pwm_set(float duty_fraction) {
     if (!isfinite(duty_fraction) || duty_fraction < 0.0f) duty_fraction = 0.0f;
     if (duty_fraction > 1.0f) duty_fraction = 1.0f;
 
-    const uint slice = pwm_gpio_to_slice_num(PIN_PWM_BACK_LEFT);
+    const uint slice     = pwm_gpio_to_slice_num(PIN_PWM_BACK_LEFT);
     const uint16_t level = (uint16_t)(duty_fraction * (float)(throttle_wrap + 1u));
     pwm_set_chan_level(slice, pwm_gpio_to_channel(PIN_PWM_BACK_LEFT), level);
     pwm_set_chan_level(slice, pwm_gpio_to_channel(PIN_PWM_BACK_RIGHT), level);
@@ -110,9 +104,7 @@ void hal_stepper_init(uint step_pin, uint dir_pin, uint enable_pin) {
     if (step_pin < count_of(stepper_rates)) stepper_rates[step_pin] = 0u;
 }
 
-void hal_stepper_stop(uint step_pin) {
-    step_output_idle(step_pin);
-}
+void hal_stepper_stop(uint step_pin) { step_output_idle(step_pin); }
 
 void hal_stepper_set_rate(uint step_pin, uint dir_pin, float steps_per_second) {
     if (!isfinite(steps_per_second)) steps_per_second = 0.0f;
@@ -124,8 +116,8 @@ void hal_stepper_set_rate(uint step_pin, uint dir_pin, float steps_per_second) {
         return;
     }
 
-    const bool direction = steps_per_second < 0.0f;
-    const uint32_t rate = (uint32_t)fabsf(steps_per_second);
+    const bool direction         = steps_per_second < 0.0f;
+    const uint32_t rate          = (uint32_t)fabsf(steps_per_second);
     const bool direction_changed = gpio_get_out_level(dir_pin) != direction;
     if (direction_changed) {
         // Halt the pulse train so no step edge falls inside the DIR setup time.
@@ -138,10 +130,10 @@ void hal_stepper_set_rate(uint step_pin, uint dir_pin, float steps_per_second) {
         step_pin < count_of(stepper_rates) ? stepper_rates[step_pin] : 0u;
     if (previous_rate == rate) return;
 
-    const uint slice = pwm_gpio_to_slice_num(step_pin);
-    const uint channel = pwm_gpio_to_channel(step_pin);
+    const uint slice         = pwm_gpio_to_slice_num(step_pin);
+    const uint channel       = pwm_gpio_to_channel(step_pin);
     const uint32_t system_hz = clock_get_hz(clk_sys);
-    uint32_t divider = (system_hz + rate * 65535u - 1u) / (rate * 65535u);
+    uint32_t divider         = (system_hz + rate * 65535u - 1u) / (rate * 65535u);
     if (divider < 1u) divider = 1u;
     if (divider > 255u) divider = 255u;
     uint32_t period = system_hz / (divider * rate);
@@ -175,14 +167,13 @@ void hal_stepper_set_rate(uint step_pin, uint dir_pin, float steps_per_second) {
     if (step_pin < count_of(stepper_rates)) stepper_rates[step_pin] = rate;
 }
 
-int hal_usb_read_byte(void) {
-    return getchar_timeout_us(0u);
-}
+int hal_usb_read_byte(void) { return getchar_timeout_us(0u); }
 
-int hal_usb_connected(void) {
-    return stdio_usb_connected();
-}
+int hal_usb_connected(void) { return stdio_usb_connected(); }
 
-void hal_usb_write(const uint8_t *data, size_t length) {
-    for (size_t i = 0; i < length; ++i) putchar_raw(data[i]);
+// Raw, without CR/LF translation (a 0x0A byte must stay one byte). If the host isn't
+// reading, the frame is dropped after PICO_STDIO_USB_STDOUT_TIMEOUT_US (CMakeLists.txt)
+// instead of stalling the control loop.
+void hal_usb_write(const uint8_t* data, size_t length) {
+    stdio_put_string((const char*)data, (int)length, false, false);
 }

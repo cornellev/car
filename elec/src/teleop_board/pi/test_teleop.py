@@ -2,16 +2,24 @@ import unittest
 
 import protocol
 from controls import Command
-from teleop import throttle_hold_reasons
+
+try:
+    from teleop import throttle_hold_reasons
+except ImportError:  # pyserial missing; link.py imports it
+    throttle_hold_reasons = None
 
 OK_STATUS = (protocol.STATUS_COMMAND_ACTIVE | protocol.STATUS_STEER_SENSOR_OK
              | protocol.STATUS_BRAKE_SENSOR_OK)
 
 
-def telemetry(status):
-    return protocol.Telemetry(1, 0.0, 0.0, 0, 0, 0, 0, 0.0, status, 1.6, 0.372)
+def telemetry(status, steering_volts=1.6):
+    return protocol.Telemetry(steering_deg=0.0, brake_fraction=0.0, wheel_front_left=0.0,
+                              wheel_front_right=0.0, wheel_back_right=0.0,
+                              wheel_back_left=0.0, speed_mps=0.0, throttle_fraction=0.0,
+                              status=status, steering_volts=steering_volts, brake_volts=0.372)
 
 
+@unittest.skipIf(throttle_hold_reasons is None, "pyserial not installed")
 class ThrottleHoldReasonsTest(unittest.TestCase):
     def test_nothing_holding(self):
         self.assertEqual(throttle_hold_reasons(Command(0, 1.0, 0), telemetry(OK_STATUS),
@@ -45,15 +53,16 @@ class ThrottleHoldReasonsTest(unittest.TestCase):
                                                         telemetry(OK_STATUS), False, False)[0])
 
 
+@unittest.skipIf(throttle_hold_reasons is None, "pyserial not installed")
 class SteerZeroReasonTest(unittest.TestCase):
     def test_out_of_window_center_is_explained(self):
         status = (protocol.STATUS_COMMAND_ACTIVE | protocol.STATUS_STEER_SENSOR_OK
                   | protocol.STATUS_BRAKE_SENSOR_OK | protocol.STATUS_CLUTCHES_ENGAGED
                   | protocol.STATUS_STEER_UNCALIBRATED)
-        t = protocol.Telemetry(1, 0.0, 0.0, 0, 0, 0, 0, 0.0, status, 0.6, 0.372)
+        t = telemetry(status, steering_volts=0.6)
         reasons = throttle_hold_reasons(Command(0, 1.0, 0), t, False, False)
         self.assertTrue(any("sensor wrap" in r for r in reasons))
-        ok = protocol.Telemetry(1, 0.0, 0.0, 0, 0, 0, 0, 0.0, status, 1.6, 0.372)
+        ok = telemetry(status)
         reasons = throttle_hold_reasons(Command(0, 1.0, 0), ok, False, False)
         self.assertIn("steering not zeroed yet", reasons)
 

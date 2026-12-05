@@ -25,7 +25,7 @@ import protocol
 from link import VehicleLink, find_port
 
 FRESH_S = 0.5            # telemetry older than this is ignored
-ACTIVE_TIMEOUT_S = 4.0   # includes link.py's sequence resync after a restart
+ACTIVE_TIMEOUT_S = 4.0   # first command to the firmware reporting it active
 FAILSAFE_TIMEOUT_S = 1.5  # firmware times out 0.5 s after the last command
 STEER_TOLERANCE_DEG = 1.5
 STEER_LIMIT_MARGIN_DEG = 2.0
@@ -99,8 +99,9 @@ def summarize(rows: list[tuple], bucket_s: float = 1.0) -> list[str]:
             f"{statistics.mean(steer_v):.3f} V [{min(steer_v):.3f}..{max(steer_v):.3f}]  "
             f"brake {statistics.mean(t.brake_percent for t in ts):5.1f}% "
             f"{statistics.mean(brake_v):.3f} V [{min(brake_v):.3f}..{max(brake_v):.3f}]  "
-            f"rpm BL {max(t.rpm_back_left for t in ts):4d} BR {max(t.rpm_back_right for t in ts):4d} "
-            f"FL {max(t.rpm_front_left for t in ts):4d} FR {max(t.rpm_front_right for t in ts):4d}")
+            f"rpm BL {max(t.rpm_back_left for t in ts):4.0f} BR {max(t.rpm_back_right for t in ts):4.0f} "
+            f"FL {max(t.rpm_front_left for t in ts):4.0f} FR {max(t.rpm_front_right for t in ts):4.0f}  "
+            f"speed max {max(t.speed_mph for t in ts):4.1f} mph")
     return lines
 
 
@@ -148,8 +149,8 @@ def run_record(port: str, seconds: float) -> int:
         last = None
         while time.monotonic() - start < seconds and link.error is None:
             telemetry, _ = link.latest_telemetry()
-            if telemetry is not None and telemetry.sequence != last:
-                last = telemetry.sequence
+            if telemetry is not None and telemetry is not last:
+                last = telemetry
                 rows.append((time.monotonic() - start, telemetry))
             time.sleep(0.02)
     if not rows:
@@ -192,7 +193,8 @@ def run_link(port: str) -> int:
         checks.check(wait_for(link, lambda t: t.command_active and not t.failsafe_requested,
                               FAILSAFE_TIMEOUT_S) is not None,
                      "normal control resumes after failsafe request")
-        checks.check(link.stats.bad_frames == 0, f"no corrupted frames ({link.stats})")
+        checks.check(link.stats.bad_frames == 0 and link.stats.ignored_frames == 0,
+                     f"no corrupted or unexpected frames ({link.stats})")
     with VehicleLink(port, send_commands=False) as link:
         stopped = wait_for(link, lambda t: not t.host_link_active and not t.command_active,
                            FAILSAFE_TIMEOUT_S)

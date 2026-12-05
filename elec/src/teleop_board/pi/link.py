@@ -16,14 +16,7 @@ RPI_USB_VID = 0x2E8A  # Raspberry Pi (RP2040 pico_stdio_usb)
 # Never 1200: opening the port at 1200 baud reboots the RP2040 into BOOTSEL.
 BAUD = 115200
 
-# The firmware drops any message whose sequence is not newer (int16 compare)
-# than the last one it accepted, and never forgets that value. After a client
-# restart our sequence may look "old" and every message would be ignored. If
-# fresh telemetry says the host link is inactive while we are sending, jump
-# ahead by a quarter of the sequence space; one of four jumps always lands in
-# the accepted half. Remove once the firmware clears its sequence on timeout.
-RESYNC_AFTER_S = 0.75
-RESYNC_JUMP = 0x4000
+# The firmware times out 500 ms after the last DRIVE or FAILSAFE message.
 MIN_SEND_HZ = 5.0
 
 
@@ -39,9 +32,9 @@ class LinkStats:
     commands_sent: int = 0
     failsafe_sent: int = 0
     clutch_sent: int = 0
-    resyncs: int = 0
     good_frames: int = 0
-    bad_frames: int = 0
+    bad_frames: int = 0      # didn't COBS-decode, or too long (line noise, v3 firmware)
+    ignored_frames: int = 0  # decoded, but not v4 telemetry of the right length
 
 
 class VehicleLink:
@@ -67,10 +60,8 @@ class VehicleLink:
         self._failsafe_reason: Optional[int] = None
         self._clutches: Optional[bool] = None
         self._trim_steps: list[float] = []
-        self._sequence = 0
         self._telemetry: Optional[protocol.Telemetry] = None
         self._telemetry_time = 0.0
-        self._inactive_since: Optional[float] = None
         self._parser = protocol.FrameParser()
         self.stats = LinkStats()
 
@@ -110,9 +101,10 @@ class VehicleLink:
 
     def set_command(self, steering_deg: float, speed_mph: float,
                     brake_percent: float, signed_brake: bool = False) -> None:
-        """Streams this command; also ends any failsafe request. signed_brake
-        (bench firmware only) lets brake_percent go to -100: a motor rate
-        toward released."""
+        """Streams this command (operator units; protocol.encode_command
+        converts them to m/s and a brake fraction); also ends any failsafe
+        request. signed_brake (bench firmware only) lets brake_percent go to
+        -100: a motor rate toward released."""
         with self._lock:
             self._steering_deg = steering_deg
             self._speed_mph = speed_mph
@@ -127,8 +119,8 @@ class VehicleLink:
             self._failsafe_reason = reason
 
     def set_clutches(self, engaged: Optional[bool]) -> None:
-        """Bench firmware only: also stream a clutch message (engage or release)
-        after each command. None stops sending them."""
+        """Bench and calibration firmware only: also stream a clutch message
+        (engage or release) after each command. None stops sending them."""
         with self._lock:
             self._clutches = engaged
 
@@ -142,30 +134,35 @@ class VehicleLink:
             self._speed_mph = 0.0
 
     def latest_telemetry(self) -> tuple[Optional[protocol.Telemetry], float]:
-        """Returns the newest telemetry and its age in seconds (inf if none)."""
+        """Returns the newest telemetry and its age in seconds (inf if none).
+        Each received frame is a new Telemetry object, so callers spot a new
+        frame with `is not`."""
         with self._lock:
             if self._telemetry is None:
                 return None, float("inf")
             return self._telemetry, time.monotonic() - self._telemetry_time
 
+    def waiting_hint(self) -> str:
+        """Why there may be no telemetry, for "waiting for telemetry" lines."""
+        if self.stats.bad_frames or self.stats.ignored_frames:
+            return ("data arrives but none is protocol 4 telemetry: firmware older "
+                    "than this script? reflash it")
+        return "is the RP2040 running the firmware?"
+
     def _write_next(self) -> None:
         with self._lock:
-            self._sequence = (self._sequence + 1) & 0xFFFF
             if self._failsafe_reason is not None:
-                frame = protocol.encode_failsafe(self._sequence, self._failsafe_reason)
+                frame = protocol.encode_failsafe(self._failsafe_reason)
                 self.stats.failsafe_sent += 1
             else:
-                frame = protocol.encode_command(self._sequence, self._steering_deg,
-                                                self._speed_mph, self._brake_percent,
-                                                brake_min=self._brake_min)
+                frame = protocol.encode_command(self._steering_deg, self._speed_mph,
+                                                self._brake_percent, brake_min=self._brake_min)
                 self.stats.commands_sent += 1
             if self._clutches is not None:
-                self._sequence = (self._sequence + 1) & 0xFFFF
-                frame += protocol.encode_clutch(self._sequence, self._clutches)
+                frame += protocol.encode_clutch(self._clutches)
                 self.stats.clutch_sent += 1
             for step in self._trim_steps:
-                self._sequence = (self._sequence + 1) & 0xFFFF
-                frame += protocol.encode_steer_trim(self._sequence, step)
+                frame += protocol.encode_steer_trim(step)
             self._trim_steps.clear()
         self._serial.write(frame)
 
@@ -174,7 +171,6 @@ class VehicleLink:
         try:
             while not self._stop.is_set():
                 self._write_next()
-                self._maybe_resync()
                 next_send += self._period
                 delay = next_send - time.monotonic()
                 if delay > 0:
@@ -185,21 +181,6 @@ class VehicleLink:
             self.error = error
             self._stop.set()
 
-    def _maybe_resync(self) -> None:
-        now = time.monotonic()
-        with self._lock:
-            telemetry = self._telemetry
-            fresh = telemetry is not None and now - self._telemetry_time < 0.5
-            if not fresh or telemetry.host_link_active:
-                self._inactive_since = None
-                return
-            if self._inactive_since is None:
-                self._inactive_since = now
-            elif now - self._inactive_since >= RESYNC_AFTER_S:
-                self._sequence = (self._sequence + RESYNC_JUMP) & 0xFFFF
-                self._inactive_since = now
-                self.stats.resyncs += 1
-
     def _read_loop(self) -> None:
         try:
             while not self._stop.is_set():
@@ -207,10 +188,15 @@ class VehicleLink:
                 if not data:
                     continue
                 for frame in self._parser.feed(data):
-                    if (frame.type != protocol.TYPE_TELEMETRY
-                            or len(frame.payload) not in protocol.TELEMETRY_PAYLOADS):
+                    telemetry = None
+                    if frame.type == protocol.TYPE_TELEMETRY:
+                        try:  # wrong length or protocol version: ignored
+                            telemetry = protocol.Telemetry.from_payload(frame.payload)
+                        except ValueError:
+                            pass
+                    if telemetry is None:
+                        self.stats.ignored_frames += 1
                         continue
-                    telemetry = protocol.Telemetry.from_payload(frame.sequence, frame.payload)
                     with self._lock:
                         self._telemetry = telemetry
                         self._telemetry_time = time.monotonic()

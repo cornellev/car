@@ -69,8 +69,9 @@ def format_telemetry(t: protocol.Telemetry) -> list[str]:
         f"brake     {t.brake_percent:7.2f} %     "
         f"{sensor(t.brake_volts, t.brake_sensor_ok, 'brake', t.brake_at_limit, t.brake_calibrated)}",
         f"throttle  {t.throttle_percent:7.2f} %",
-        f"rpm       FL {t.rpm_front_left:5d}  FR {t.rpm_front_right:5d}  "
-        f"BL {t.rpm_back_left:5d}  BR {t.rpm_back_right:5d}",
+        f"speed     {t.speed_mph:7.2f} mph   "
+        f"rpm FL {t.rpm_front_left:5.0f}  FR {t.rpm_front_right:5.0f}  "
+        f"BL {t.rpm_back_left:5.0f}  BR {t.rpm_back_right:5.0f}",
         f"clutches  {'ENGAGED' if t.clutches_engaged else 'released'}",
         f"command   {'ACTIVE' if t.command_active else 'inactive'}"
         + (("   FAILSAFE BRAKING (" + ("requested by client" if t.failsafe_requested
@@ -87,15 +88,15 @@ def format_telemetry(t: protocol.Telemetry) -> list[str]:
 
 
 def run_monitor(link: VehicleLink) -> int:
-    last_sequence = None
+    last = None
     try:
         while link.error is None:
             telemetry, age = link.latest_telemetry()
-            if telemetry is not None and telemetry.sequence != last_sequence:
-                last_sequence = telemetry.sequence
-                print(f"#{telemetry.sequence:5d}  " + "  |  ".join(format_telemetry(telemetry)))
+            if telemetry is not None and telemetry is not last:
+                last = telemetry
+                print("  |  ".join(format_telemetry(telemetry)))
             elif age > TELEMETRY_LOST_S:
-                print("waiting for telemetry (is DTR asserted / firmware running?)")
+                print(f"waiting for telemetry ({link.waiting_hint()})")
                 time.sleep(TELEMETRY_LOST_S)
             time.sleep(0.05)
     except KeyboardInterrupt:
@@ -290,8 +291,8 @@ def run_teleop(link: VehicleLink, args: argparse.Namespace, source) -> int:
                                  min(protocol.STEER_TRIM_MAX_DEG, trim_total + command.trim_deg))
             source.feedback(telemetry is not None and not link_lost
                             and telemetry.command_active)
-            if log is not None and telemetry is not None and telemetry.sequence != last_logged:
-                last_logged = telemetry.sequence
+            if log is not None and telemetry is not None and telemetry is not last_logged:
+                last_logged = telemetry
                 log.write(json.dumps({
                     "time": time.time(),
                     "sent": {"failsafe": command.failsafe, "steering_deg": steering,
@@ -343,7 +344,7 @@ def run_teleop(link: VehicleLink, args: argparse.Namespace, source) -> int:
             stats = link.stats
             counters = (f"sent {stats.commands_sent}  failsafe {stats.failsafe_sent}"
                         f"  frames ok {stats.good_frames}"
-                        f"  bad {stats.bad_frames}  seq resyncs {stats.resyncs}")
+                        f"  bad {stats.bad_frames}  ignored {stats.ignored_frames}")
             if telemetry is not None:
                 counters += f"  telemetry age {age:4.1f}s"
             put(row, counters)
