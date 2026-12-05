@@ -224,8 +224,11 @@ uint16_t mcp_crc16(const uint8_t* data, size_t len, uint16_t crc = 0xFFFF) {
     return crc;
 }
 
+// the 2 KB message RAM, the rest of the address space is SFRs
+bool is_ram(uint16_t addr) { return addr >= 0x400 && addr < 0xC00; }
+
 int crc_length_field(uint16_t addr, size_t len, uint8_t* n) {
-    const bool isRam = addr >= 0x400 && addr < 0xC00;
+    const bool isRam = is_ram(addr);
     if (isRam && len % 4 != 0) {
         return 0;
     }
@@ -290,11 +293,41 @@ void MCP251863::csDeselect() const {
 }
 
 int MCP251863::writeAddr(uint16_t startAddr, const uint8_t* data, size_t len) {
-    MCP_TRY(writeAddrUnchecked(startAddr, data, len));
-    if (writeMode_ != WriteMode::WM_MCP_NORM) {
-        return crcCheckPassed();
+    if (writeMode_ == WriteMode::WM_MCP_NORM) {
+        return writeAddrUnchecked(startAddr, data, len);
     }
-    return 1;
+    // WRITE_CRC lands data before the crc check, so sfr bytes use WRITE_SAFE, which drops bad ones
+    // ram keeps WRITE_CRC, since a message object counts only once a later UINC write commits it
+    if (!is_ram(startAddr)) {
+        for (size_t i = 0; i < len; i++) {
+            MCP_TRY(writeSafeByte(static_cast<uint16_t>(startAddr + i), data[i]));
+        }
+        return 1;
+    }
+    MCP_TRY(writeAddrUnchecked(startAddr, data, len));
+    return crcCheckPassed();
+}
+
+int MCP251863::writeSafeByte(uint16_t addr, uint8_t value) {
+    uint8_t message[3];
+    message[0] = (std::to_underlying(Command::CMD_MCP_WRASF) << 4) | (addr >> 8);
+    message[1] = addr & 0xFF;
+    message[2] = value;
+    // the crc covers the command, address, and data, with no length field
+    const uint16_t crc  = mcp_crc16(message, 3);
+    uint8_t crcBytes[2] = {static_cast<uint8_t>(crc >> 8), static_cast<uint8_t>(crc)};
+
+    // a byte that failed its crc was not written, so sending it again is safe
+    for (int i = 0; i < 3; i++) {
+        csSelect();
+        spi_write_blocking(spi_, message, 3);
+        spi_write_blocking(spi_, crcBytes, 2);
+        csDeselect();
+        if (crcCheckPassed()) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int MCP251863::writeAddrUnchecked(uint16_t startAddr, const uint8_t* data, size_t len) {
@@ -397,8 +430,10 @@ bool MCP251863::eccCheckPassed() {
     uint8_t buff            = 0;
     const uint16_t ecc_addr = std::to_underlying(RegisterAddress::REG_MCP_ECCSTAT);
     MCP_TRY(readAddr(ecc_addr, &buff, 1));
-    if ((buff & 0b00000100) != 0) {  // DEDIF
-        eccDoubleErrors_++;
+    // errata DS80000789: single error correction does not always work, so SECIF means a corrupt
+    // word too, the same as DEDIF
+    if ((buff & 0b00000110) != 0) {  // DEDIF, SECIF
+        eccErrors_++;
         const uint8_t zero = 0;
         (void)writeAddr(ecc_addr, &zero, 1);
         return false;
@@ -962,10 +997,10 @@ int MCP251863::getStatus(Status* status) {
     MCP_TRY(readReg(std::to_underlying(RegisterAddress::REG_MCP_C1BDIAGx), &s.bdiag0));
     MCP_TRY(readReg(std::to_underlying(RegisterAddress::REG_MCP_C1BDIAGx) + 4, &s.bdiag1));
     MCP_TRY(readReg(std::to_underlying(RegisterAddress::REG_MCP_CRC), &s.crc));
-    s.errors            = decode_trec(trec);
-    s.ecc_double_errors = eccDoubleErrors_;
-    s.spi_crc_errors    = spiCrcErrors_;
-    *status             = s;
+    s.errors         = decode_trec(trec);
+    s.ecc_errors     = eccErrors_;
+    s.spi_crc_errors = spiCrcErrors_;
+    *status          = s;
     return 1;
 }
 

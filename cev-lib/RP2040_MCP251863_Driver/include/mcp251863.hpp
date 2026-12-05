@@ -241,7 +241,7 @@ struct Status {
     uint32_t bdiag1;  // CiBDIAG1 - bus diagnostic register 1
     uint32_t crc;
     uint32_t spi_crc_errors;
-    uint32_t ecc_double_errors;
+    uint32_t ecc_errors;
 };
 
 struct FifoStatus {
@@ -277,8 +277,8 @@ class MCP251863 {
 
     DriverState state_ = DriverState::Uninitialized;
 
-    uint32_t spiCrcErrors_    = 0;  // counted by crcCheckPassed, reported in Status
-    uint32_t eccDoubleErrors_ = 0;  // counted by eccCheckPassed, reported in Status
+    uint32_t spiCrcErrors_ = 0;  // counted by crcCheckPassed, reported in Status
+    uint32_t eccErrors_    = 0;  // counted by eccCheckPassed, reported in Status
 
     FifoInfo fifoInfo[31];
 
@@ -328,9 +328,11 @@ class MCP251863 {
     int writeAddr(uint16_t startAddr, const uint8_t* data, size_t len);
     // writeAddr without the CRC flag check
     int writeAddrUnchecked(uint16_t startAddr, const uint8_t* data, size_t len);
+    // one sfr byte with WRITE_SAFE, retried up to 3 times; 0 if every try failed its crc
+    int writeSafeByte(uint16_t addr, uint8_t value);
     // reads and clears CRCERRIF/FERRIF, counts crc errors; false if either was set
     bool crcCheckPassed();
-    // reads and clears DEDIF/SECIF, counts double errors; false if a double error was seen
+    // reads and clears DEDIF/SECIF, counts an ecc error; false if either was set
     bool eccCheckPassed();
 
     // write the nominal and data bit timing; only valid in config mode
