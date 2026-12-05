@@ -26,9 +26,14 @@ endif()
 include(${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake)
 doctest_discover_tests(chuds-tests)
 
-# a rejected wire body is a compile error, so each case builds compile_fail.cpp
-# a case passes only if the build fails with the opt-in error, not some unrelated one
-foreach(case make_message body_as)
+# a rejected wire body, unregistered body, or bad id is a compile error, so each case builds
+# compile_fail.cpp, and passes only if the build fails with its own error, not an unrelated one
+set(compile_fail_make_message "wire body must opt in")
+set(compile_fail_body_as "wire body must opt in")
+set(compile_fail_catalog_body "CatalogMessage")
+set(compile_fail_bus_send "CatalogMessage")
+set(compile_fail_node_id "id_field_out_of_range")
+foreach(case make_message body_as catalog_body bus_send node_id)
     string(TOUPPER "BAD_${case}" define)
     add_library(chuds-compile-${case} OBJECT EXCLUDE_FROM_ALL compile_fail.cpp)
     target_link_libraries(chuds-compile-${case} PRIVATE chuds)
@@ -40,7 +45,7 @@ foreach(case make_message body_as)
              COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target chuds-compile-${case})
     # concurrent builds of one build tree corrupt ninja's state
     set_tests_properties(${test} PROPERTIES
-        PASS_REGULAR_EXPRESSION "wire body must opt in"
+        PASS_REGULAR_EXPRESSION "${compile_fail_${case}}"
         RESOURCE_LOCK build-tree)
 endforeach()
 

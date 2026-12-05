@@ -15,21 +15,19 @@ struct RxLog {
     int last_body{-1};
 
     void log(const chuds::Message& m) {
-        const bool body_state = chuds::catalog_body<chuds::BodyState>(m).has_value();
-        const auto blink      = chuds::catalog_body<chuds::StatusBlink>(m);
-        const bool to_me      = (m.band == chuds::Band::Command && m.subaddress == node) ||
+        auto body_state  = chuds::catalog_body<chuds::BodyState>(m);
+        const auto blink = chuds::catalog_body<chuds::StatusBlink>(m);
+        const bool to_me = (m.band == chuds::Band::Command && m.subaddress == node) ||
                            (blink && blink->node == node);
         if (!body_state && !to_me && m.band != chuds::Band::Emergency) {
             return;
         }
         if (body_state) {
-            if (auto b = chuds::body_as<chuds::BodyState>(m)) {
-                b->set_blink_phase(false);
-                if (b->raw() == last_body) {
-                    return;
-                }
-                last_body = b->raw();
+            body_state->set_blink_phase(false);
+            if (body_state->raw() == last_body) {
+                return;
             }
+            last_body = body_state->raw();
         }
         std::printf("rx ");
         chuds::print_message(m);

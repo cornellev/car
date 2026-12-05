@@ -45,6 +45,19 @@ TEST_CASE("the top standard id decodes to a reserved band") {
     CHECK_FALSE(CanId::from_raw(0x800).is_standard());
 }
 
+TEST_CASE("node_id puts a node's message number in the low nibble of its block") {
+    static_assert(node_id(Band::Telemetry, 0x10, 0).raw() == 0x210);
+    static_assert(node_id(Band::Status, 0x20, 3).raw() == 0x323);
+    static_assert(node_id(Band::Command, 0x30, 0xF).raw() == 0x13F);
+    CHECK(true);
+}
+
+TEST_CASE("broadcast_id is block 0 of the Command band") {
+    static_assert(broadcast_id(0x8).raw() == 0x108);
+    static_assert(broadcast_id(0xF).raw() == 0x10F);
+    CHECK(true);
+}
+
 TEST_CASE("only the four defined bands are valid") {
     CHECK(is_valid(Band::Emergency));
     CHECK(is_valid(Band::Command));

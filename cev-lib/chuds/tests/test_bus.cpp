@@ -1,6 +1,5 @@
 #include <doctest/doctest.h>
 
-#include <cstdint>
 #include <expected>
 #include <optional>
 #include <type_traits>
@@ -69,12 +68,6 @@ struct Scripted {
     }
     [[nodiscard]] RxResult recv() const { return rx; }
 };
-
-// a body whose id names a reserved band
-struct ReservedBandBody {
-    static constexpr CanId kId{static_cast<Band>(4), 0x08};
-    std::uint8_t bits{};
-};
 }  // namespace
 
 static_assert(!std::is_copy_constructible_v<Bus<Loopback>>);
@@ -124,7 +117,7 @@ TEST_CASE("a bus builds a struct body message in one send call") {
     CHECK(bus.send(state).has_value());
     const auto r = bus.recv();
     REQUIRE(r.has_value());
-    const auto back = body_as<BodyState>(*r);
+    const auto back = catalog_body<BodyState>(*r);
     REQUIRE(back.has_value());
     CHECK(back->raw() == state.raw());
 }
@@ -167,7 +160,7 @@ TEST_CASE("a bus passes every receive error through") {
     }
 }
 
-TEST_CASE("a struct send with an invalid band never reaches the transport") {
+TEST_CASE("a message with an invalid band never reaches the transport") {
     int sends{};
     Bus<Scripted> bus{
         Scripted{
@@ -176,7 +169,7 @@ TEST_CASE("a struct send with an invalid band never reaches the transport") {
             .sends = &sends,
         },
     };
-    CHECK(bus.send(ReservedBandBody{}) == std::unexpected(TxError::Error));
+    CHECK(bus.send(Message{.band = static_cast<Band>(4)}) == std::unexpected(TxError::Error));
     CHECK(sends == 0);
 }
 

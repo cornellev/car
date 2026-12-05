@@ -74,4 +74,25 @@ inline constexpr CanId kMaxStandardId = CanId::from_raw(0x7FF);
 // a band value is defined only over the dense range Emergency..Status
 [[nodiscard]] constexpr bool is_valid(Band band) { return band <= Band::Status; }
 
+namespace detail {
+// not constexpr, so calling it from node_id or broadcast_id fails the build
+inline void id_field_out_of_range() {}
+}  // namespace detail
+
+// node's message number `message` (0-15) in a band, id 0xBNM for node block 0xN0
+[[nodiscard]] consteval CanId node_id(Band band, std::uint8_t node, std::uint8_t message) {
+    if ((node & 0x0F) != 0 || node == 0 || message > 0x0F) {
+        detail::id_field_out_of_range();
+    }
+    return {band, static_cast<std::uint8_t>(node | message)};
+}
+
+// broadcast command number `message` (0-15), id 0x10M in the Command band's block 0
+[[nodiscard]] consteval CanId broadcast_id(std::uint8_t message) {
+    if (message > 0x0F) {
+        detail::id_field_out_of_range();
+    }
+    return {Band::Command, message};
+}
+
 }  // namespace chuds

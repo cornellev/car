@@ -6,6 +6,7 @@
 #include <string_view>
 #include <utility>
 
+#include "chuds/catalog.hpp"
 #include "chuds/message.hpp"
 #include "chuds/transport.hpp"
 
@@ -40,8 +41,8 @@ class Bus {
         return t_.send(*f);
     }
 
-    // build a message from a struct body and send it on the id the struct owns
-    template <class Body>
+    // build a message from a catalog body and send it on the id the struct owns
+    template <CatalogMessage Body>
     TxResult send(const Body& body) {
         const auto m = make_message(body);
         if (!m) {

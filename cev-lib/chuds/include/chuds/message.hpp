@@ -137,13 +137,6 @@ template <class T>
     return std::bit_cast<T>(bytes);
 }
 
-// m's body as B when m is on B's id, see catalog.hpp
-// body_as checks the id and the padded length, so this is the same read
-template <class B>
-[[nodiscard]] constexpr std::optional<B> catalog_body(const Message& m) {
-    return body_as<B>(m);
-}
-
 // make a STOP message
 // transmits in the Emergency band with a subaddress as the severity (0 is the most severe)
 // body contains [sender][reason]

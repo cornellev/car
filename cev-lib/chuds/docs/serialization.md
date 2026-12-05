@@ -54,6 +54,7 @@ themselves.
    enums. No pointers, no `std::string`/`std::string_view`/`std::vector`/`std::span`, no
    `bool` (see above), and no bit-fields (their bit layout is up to the compiler).
 2. Order fields so there is no padding, then `static_assert(sizeof(T) == N)`.
-3. Add `static constexpr CanId kId{Band::..., sub};` inside the struct. It is `static`, so it
-   takes up no bytes. Receivers read it with `catalog_body<T>(m)`.
-4. Add the struct to `AllMessages` in `catalog.hpp`, so the id checks cover it.
+3. Add `static constexpr CanId kId = node_id(Band::..., kNodeId, n);` inside the struct, or
+   `broadcast_id(n)` for a command to every node. It is `static`, so it takes up no bytes.
+4. Add the struct to `AllMessages` in `catalog.hpp`, so the id checks cover it. `bus.send(body)`
+   and `catalog_body<T>(m)` refuse to compile for a struct that is not listed.

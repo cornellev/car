@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstdint>
+#include <optional>
 
 #include "chuds/ids.hpp"
+#include "chuds/message.hpp"
 
 namespace chuds {
 
@@ -14,7 +17,7 @@ namespace chuds {
 class BodyState {
    public:
     // can id 0x108
-    static constexpr CanId kId{Band::Command, 0x08};
+    static constexpr CanId kId = broadcast_id(0x8);
 
     constexpr BodyState() = default;
 
@@ -64,7 +67,7 @@ constexpr std::uint8_t kNodeId = 0x10;
 // telemetry body, published once per cycle
 struct Telemetry {
     // can id 0x210
-    static constexpr CanId kId{Band::Telemetry, kNodeId};
+    static constexpr CanId kId = node_id(Band::Telemetry, kNodeId, 0);
 
     std::uint32_t ts{};         // local microseconds since boot, wraps at 2^32; not synchronized
     std::uint16_t rpm_left{};   // whole wheel RPM, rounded to nearest
@@ -84,7 +87,7 @@ constexpr std::uint8_t kNodeId = 0x20;
 // telemetry body, published once per cycle
 struct Telemetry {
     // can id 0x220
-    static constexpr CanId kId{Band::Telemetry, kNodeId};
+    static constexpr CanId kId = node_id(Band::Telemetry, kNodeId, 0);
 
     std::uint32_t ts{};         // local microseconds since boot, wraps at 2^32; not synchronized
     std::uint16_t rpm_left{};   // whole wheel RPM, rounded to nearest
@@ -104,7 +107,7 @@ constexpr std::uint8_t kNodeId = 0x30;
 // telemetry body, published every report period
 struct Telemetry {
     // can id 0x230
-    static constexpr CanId kId{Band::Telemetry, kNodeId};
+    static constexpr CanId kId = node_id(Band::Telemetry, kNodeId, 0);
 
     std::uint32_t ts{};  // local microseconds since boot, wraps at 2^32; not synchronized
     float voltage{};     // bus volts, averaged over the report period
@@ -129,7 +132,7 @@ namespace chuds {
 // names, nodes ignore it unless node is their own id, and ignore 0
 struct StatusBlink {
     // can id 0x109, tentative until the id table is ratified
-    static constexpr CanId kId{Band::Command, 0x09};
+    static constexpr CanId kId = broadcast_id(0x9);
 
     std::uint8_t node{};
     std::uint8_t reserved{};  // sent as 0
@@ -172,10 +175,26 @@ template <class... Ts>
             ...);
 }
 
+template <class T, class... Ts>
+[[nodiscard]] consteval bool listed_in(TypeList<Ts...> /*unused*/) {
+    return (std::same_as<T, Ts> || ...);
+}
+
 }  // namespace detail
 
 static_assert(detail::ids_unique(AllMessages{}), "two messages share a CAN id");
 static_assert(detail::ids_in_node_blocks(AllMessages{}),
               "a Telemetry or Status id is outside every registered node's block");
+
+// a wire body listed in AllMessages, so the id checks above cover it
+// catalog_body and Bus::send take only these, body_as and make_message take any WireBody
+template <class T>
+concept CatalogMessage = WireBody<T> && detail::listed_in<T>(AllMessages{});
+
+// m's body as B when m is on B's id and its length is the padded size of B
+template <CatalogMessage B>
+[[nodiscard]] constexpr std::optional<B> catalog_body(const Message& m) {
+    return body_as<B>(m);
+}
 
 }  // namespace chuds
