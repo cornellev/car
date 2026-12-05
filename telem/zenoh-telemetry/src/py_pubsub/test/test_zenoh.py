@@ -18,6 +18,7 @@ import pytest
 import zenoh
 
 from py_pubsub import publisher_spi
+from py_pubsub.fake_publisher import FakePublisher
 from py_pubsub.latency_reporter import LatencyReporter
 from py_pubsub.publisher_member_function import MinimalPublisher
 from py_pubsub.subscriber_member_function import MinimalSubscriber
@@ -149,6 +150,47 @@ def test_simulated_publisher_contract(network):
     assert all(type(value) is int and 0 <= value <= 1023 for value in data.values())
 
 
+def test_fake_publisher_uses_dashboard_telemetry_contract(network):
+    publisher, subscriber = network
+    messages = Queue()
+    subscriber.declare_subscriber("spi_data", messages.put)
+    node = FakePublisher(publisher)
+    try:
+        wait_for(lambda: node.publisher_.matching_status.matching)
+        node.timer_callback()
+        sample = messages.get(timeout=5)
+        assert sample.encoding == zenoh.Encoding.APPLICATION_JSON
+        data = json.loads(sample.payload.to_string())
+        assert set(data) == {
+            "seq",
+            "global_ts",
+            "errcount",
+            "power",
+            "steering",
+            "rpm_front",
+            "rpm_back",
+            "gps",
+            "motor",
+            "filtered",
+            "_t_publish_ns",
+        }
+        assert set(data["power"]) == {"ts", "current", "voltage"}
+        assert set(data["steering"]) == {"ts", "brake_pressure", "turn_angle"}
+        assert set(data["rpm_front"]) == {"ts", "rpm_left", "rpm_right"}
+        assert set(data["rpm_back"]) == {"ts", "rpm_left", "rpm_right"}
+        assert set(data["gps"]) == {"ts", "lat", "long", "heading", "speed"}
+        assert set(data["motor"]) == {"ts", "rpm", "duty_cycle"}
+        assert set(data["filtered"]) == {"speed"}
+        assert data["seq"] == 0
+        assert data["errcount"] == 0
+        assert data["gps"]["lat"] == pytest.approx(42.4440, abs=0.0001)
+        assert data["gps"]["long"] == pytest.approx(-76.5019, abs=0.0001)
+        assert data["filtered"]["speed"] > 0
+        assert data["_t_publish_ns"] > 0
+    finally:
+        node.close()
+
+
 def test_demo_roundtrip(network, caplog):
     caplog.set_level(logging.INFO)
     publisher, subscriber = network
@@ -208,6 +250,7 @@ def test_latency_reporter_survives_invalid_payloads(network, caplog, monkeypatch
         ("talker", "spi_data"),
         ("listener", "spi_data"),
         ("publisher_test", "spi_data"),
+        ("fake_publisher", "spi_data"),
         ("latency_reporter", "spi_data"),
         ("talkerdemo", "topic"),
         ("listenerdemo", "topic"),
@@ -228,7 +271,7 @@ def test_commands_deliver_and_stop(network, tmp_path, command, key, stop_signal)
             env={**os.environ, "PYTHONUNBUFFERED": "1"},
         )
         try:
-            if command in ("publisher_test", "talkerdemo"):
+            if command in ("publisher_test", "fake_publisher", "talkerdemo"):
                 messages.get(timeout=10)
             elif command == "talker":
                 # Exercise the actual CLI without requiring hardware on the host.
