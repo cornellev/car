@@ -119,6 +119,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let left_wheel_pub = session.declare_publisher(LEFT_WHEEL_KEY).await?;
     let steering_heading_pub = session.declare_publisher(STEERING_ANGLE_KEY).await?;
 
+    // A fresh sleep inside select restarts on every command, so pursuit's pose-rate publishes starve the Pico.
+    let mut send_tick = tokio::time::interval(SEND_PERIOD);
+    send_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             result = ack_sub.recv_async() => {
@@ -139,8 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
 
-            // a loop that just reads the ackermann command and sends it to the serial port at a fixed rate
-            _ = tokio::time::sleep(SEND_PERIOD) => {
+            _ = send_tick.tick() => {
                 if dry_run {
                     println!("steering: {:.3}, drivetrain: {:.3}", ackermann.steering_angle, ackermann.speed);
                     continue;
