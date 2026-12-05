@@ -15,7 +15,6 @@
 #include "config.hpp"
 #include "pico/stdlib.h"
 
-constexpr std::uint32_t kBlinkHalfPeriodMs = 500;
 // "7FF##1" plus 64 bytes as hex
 constexpr std::size_t kMaxLine = 6 + 2 * chuds::kMaxFdPayload;
 
@@ -121,17 +120,10 @@ void forward_serial(chuds::Mcp251863Transport& can, LineReader& r) {
 int main() {
     stdio_init_all();
 
-    chuds::Mcp251863Transport can{{
-        .sck  = kSpiSck,
-        .mosi = kSpiMosi,
-        .miso = kSpiMiso,
-        .cs   = kMcpCs,
-        .stby = kMcpStby,
-        .nint = kMcpInt,
-    }};
+    chuds::Mcp251863Transport can{kMcpPins};
 
     LineReader reader;
-    cev::StatusLed status{kStatusLeds, kBlinkHalfPeriodMs};
+    cev::StatusLed status{kStatusLeds};
     cev::Interval report{1000};
     cev::CanHealth can_health;
 

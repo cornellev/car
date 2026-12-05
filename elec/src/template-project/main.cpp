@@ -1,4 +1,3 @@
-#include <cstdint>
 #include <cstdio>
 
 #include "chuds/chuds.hpp"
@@ -9,26 +8,17 @@
 #include "config.hpp"
 #include "pico/stdlib.h"
 
-constexpr std::uint32_t kBlinkHalfPeriodMs = 500;
-
 // template node: blinks the LED and drains the bus
 int main() {
     stdio_init_all();
 
-    chuds::Bus<chuds::Mcp251863Transport> bus{chuds::Mcp251863Transport{{
-        .sck  = kSpiSck,
-        .mosi = kSpiMosi,
-        .miso = kSpiMiso,
-        .cs   = kMcpCs,
-        .stby = kMcpStby,
-        .nint = kMcpInt,
-    }}};
+    chuds::Bus<chuds::Mcp251863Transport> bus{chuds::Mcp251863Transport{kMcpPins}};
 
     if (!bus.ready()) {
         std::printf("can init failed\n");
     }
 
-    cev::StatusLed status{kStatusLed, kBlinkHalfPeriodMs};
+    cev::StatusLed status{kStatusLed};
     cev::CanHealth can_health;
 
     while (true) {

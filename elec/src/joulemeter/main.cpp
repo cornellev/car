@@ -14,8 +14,6 @@
 
 using namespace chuds::joulemeter;
 
-constexpr std::uint32_t kBlinkHalfPeriodMs = 500;
-
 namespace {
 
 static_assert(kVoltageAdc >= 26 && kVoltageAdc <= 29);
@@ -48,14 +46,7 @@ int main() {
     adc_gpio_init(kVoltageAdc);
     adc_gpio_init(kCurrentAdc);
 
-    chuds::Bus<chuds::Mcp251863Transport> bus{chuds::Mcp251863Transport{{
-        .sck  = kSpiSck,
-        .mosi = kSpiMosi,
-        .miso = kSpiMiso,
-        .cs   = kMcpCs,
-        .stby = kMcpStby,
-        .nint = kMcpInt,
-    }}};
+    chuds::Bus<chuds::Mcp251863Transport> bus{chuds::Mcp251863Transport{kMcpPins}};
 
     if (!bus.ready()) {
         std::printf("can init failed\n");
@@ -71,7 +62,7 @@ int main() {
     double i_sum{};
     absolute_time_t prev = get_absolute_time();
     cev::Interval report{kReportPeriodMs};
-    cev::StatusLed status{kStatusLed, kBlinkHalfPeriodMs};
+    cev::StatusLed status{kStatusLed};
     cev::CanHealth can_health;
     cev::RxLog rx_log{kNodeId};
 
