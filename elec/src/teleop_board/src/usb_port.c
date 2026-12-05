@@ -33,10 +33,13 @@ static void start(usb_port_role_t new_role, uint32_t now_us) {
 }
 
 static bool partner_present(void) {
-    // A device that's attached but still enumerating counts. Unplugging the
-    // Pi looks like a suspended bus to the device side.
+    // A device that's attached but still enumerating counts. So does a host
+    // that has sent its first setup packet (tud_connected), even before it
+    // configures the board: macOS can take longer than the device window to
+    // get there. Unplugging the host looks like a suspended bus to the device
+    // side.
     if (role == USB_PORT_HOST) return hcd_port_connect_status(0);
-    return tud_mounted() && !tud_suspended();
+    return tud_connected() && !tud_suspended();
 }
 
 void usb_port_init(void) { start(USB_PORT_DEVICE, time_us_32()); }
