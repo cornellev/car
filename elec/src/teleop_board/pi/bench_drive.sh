@@ -1,35 +1,22 @@
 #!/bin/sh
 # BENCH ONLY: drive the throttle output and the steering motor from the
-# controller with the safety interlocks off, then put the normal firmware back.
+# controller with the safety interlocks off, then put the board back in
+# vehicle mode.
 #
 #   sh bench_drive.sh                    # controller
 #   sh bench_drive.sh --input keyboard   # extra arguments go to teleop.py
 #
-# Flashes teleop_board_bench.uf2, whose throttle ignores calibration,
-# sensor and fault interlocks (brake > 5% and the comms timeout still cut it),
-# and whose steering runs open loop: stick deflection sets the motor's speed
-# (up to BENCH_STEER_MAX_STEPS_PER_S) and direction, centered stops it, no
-# travel limits. The brake motor does the same from the right stick (up =
-# toward applied, down = toward released). Wheels off the ground and both
-# motors uncoupled. Quitting restores teleop_board.uf2.
-#
-# The UF2s come from ~ (deploy_pi.ps1 -Firmware), else, run from the monorepo,
-# from elec/build/src/<variant>/. BENCH_UF2 and NORMAL_UF2 override them.
+# Switches the board to bench mode (python3 mode.py bench), whose throttle
+# ignores calibration, sensor and fault interlocks (brake > 5% and the comms
+# timeout still cut it), and whose steering runs open loop: stick deflection
+# sets the motor's speed (up to BENCH_STEER_MAX_STEPS_PER_S) and direction,
+# centered stops it, no travel limits. The brake motor does the same from the
+# right stick (up = toward applied, down = toward released). Wheels off the
+# ground and both motors uncoupled. Quitting switches back to vehicle mode; so
+# does a power cycle. Each switch reboots the RP2040 (clutches released) and
+# needs the wheels still. A --port for teleop.py is used for the switches too.
 set -eu
 cd "$(dirname "$0")"
-
-uf2() {  # uf2 <variant>
-    if [ -f "$HOME/$1.uf2" ] || [ ! -f "../../../build/src/$1/$1.uf2" ]; then
-        echo "$HOME/$1.uf2"
-    else
-        echo "$(pwd)/../../../build/src/$1/$1.uf2"
-    fi
-}
-BENCH_UF2=${BENCH_UF2:-$(uf2 teleop_board_bench)}
-NORMAL_UF2=${NORMAL_UF2:-$(uf2 teleop_board)}
-for f in "$BENCH_UF2" "$NORMAL_UF2"; do
-    [ -f "$f" ] || { echo "missing $f (copy it from elec/build/src/<variant>/)" >&2; exit 1; }
-done
 
 cat <<'EOF'
 BENCH MODE: throttle interlocks OFF, steering and brake motors open loop with NO limits.
@@ -42,22 +29,35 @@ printf 'Type BENCH to continue: '
 read -r answer
 [ "$answer" = BENCH ] || { echo "cancelled"; exit 1; }
 
+port=""
+prev=""
+for arg in "$@"; do
+    [ "$prev" = --port ] && port=$arg
+    case $arg in --port=*) port=${arg#--port=} ;; esac
+    prev=$arg
+done
+mode() {  # mode <vehicle|bench|calibrate>
+    if [ -n "$port" ]; then python3 mode.py "$1" --port "$port"; else python3 mode.py "$1"; fi
+}
+
+. .venv/bin/activate
+
 LOG=$HOME/bench_drive_restore.log
 restore() {
     # Runs on quit, Ctrl+C and SSH hang-up; the terminal may be gone, so log to
-    # a file and never let a failed echo stop the reflash.
+    # a file and never let a failed echo stop the switch back. mode.py keeps
+    # asking for 10 s: the firmware refuses for 3 s after the throttle was on.
     trap - EXIT INT TERM HUP
     set +e
-    if sh flash.sh "$NORMAL_UF2" >"$LOG" 2>&1; then
-        echo "normal firmware restored"
+    if mode vehicle >"$LOG" 2>&1; then
+        echo "back in vehicle mode"
     else
-        echo "RESTORE FAILED (see $LOG): run  sh flash.sh $NORMAL_UF2" >&2
+        echo "SWITCH BACK FAILED (see $LOG): run  python3 mode.py vehicle  or power-cycle the board" >&2
     fi
 }
 
-sh flash.sh "$BENCH_UF2"
+# Trapped before switching, so a switch that half-worked is undone too.
 trap restore EXIT
 trap 'exit 130' INT TERM HUP
-
-. .venv/bin/activate
+mode bench
 python3 teleop.py --max-speed 10 --speed-step 1 "$@" || true

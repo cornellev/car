@@ -43,11 +43,20 @@ class TelemetryOutputTest(unittest.TestCase):
         self.assertIn("STEER-SENSOR-FAULT", line)
         self.assertNotIn("BENCH-MODE", line)
 
-    def test_bench_firmware_is_flagged(self):
+    def test_bench_mode_is_flagged(self):
         t = self.sample(protocol.STATUS_BENCH_MODE)
         self.assertTrue(t.bench_mode)
         self.assertIn("BENCH-MODE", telemetry.format_line(t))
         self.assertTrue(telemetry.telemetry_dict(t)["bench_mode"])
+
+    def test_mode_is_reported(self):
+        t = protocol.Telemetry(**{**self.sample(0).__dict__, "mode": protocol.MODE_CALIBRATE})
+        data = telemetry.telemetry_dict(t)
+        self.assertEqual((data["mode"], data["mode_name"]), (2, "calibrate"))
+        self.assertNotIn("firmware", data)
+        self.assertIn("CALIBRATE-MODE", telemetry.format_line(t))
+        bench = protocol.Telemetry(**{**self.sample(0).__dict__, "mode": protocol.MODE_BENCH})
+        self.assertIn("BENCH-MODE", telemetry.format_line(bench))
 
     def test_clutch_state_is_shown(self):
         engaged = self.sample(protocol.STATUS_CLUTCHES_ENGAGED)

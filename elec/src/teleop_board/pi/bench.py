@@ -7,9 +7,11 @@
     python3 bench.py steer --delta 5         # small steering move, then back
 
 `record` never sends anything. `link`, `hold` and `steer` send commands, which
-engage both clutches until the RP2040 is reset (power cycle, or flash.sh).
-They always command the steering angle the wheel is already at (plus --delta
-for `steer`), never 0, so a calibrated steering axis never swings to center.
+engage both clutches until the RP2040 is reset (power cycle, mode switch or
+flash.sh). They need vehicle mode (closed-loop steering) and switch the board
+to it first if it's in bench or calibrate mode. They always command the
+steering angle the wheel is already at (plus --delta for `steer`), never 0,
+so a calibrated steering axis never swings to center.
 Don't run this alongside teleop.py or telemetry.py; they share the serial port.
 """
 
@@ -22,7 +24,7 @@ import time
 from typing import Callable, Optional
 
 import protocol
-from link import VehicleLink, find_port
+from link import VehicleLink, find_port, set_mode
 
 FRESH_S = 0.5            # telemetry older than this is ignored
 ACTIVE_TIMEOUT_S = 4.0   # first command to the firmware reporting it active
@@ -125,11 +127,12 @@ def steering_problem(t: protocol.Telemetry) -> Optional[str]:
 def require_idle(port: str) -> protocol.Telemetry:
     with VehicleLink(port, send_commands=False) as link:
         telemetry = current(link)
-    # The bench and calibration builds read the steering command as a motor
-    # rate, not a target angle, so "hold this angle" would keep turning.
-    if telemetry.firmware != protocol.FIRMWARE_VEHICLE:
-        raise RuntimeError("needs the vehicle firmware (the bench and calibration builds "
-                           "run steering open loop): sh flash.sh")
+    # Bench and calibrate modes read the steering command as a motor rate,
+    # not a target angle, so "hold this angle" would keep turning.
+    if not telemetry.vehicle_mode:
+        raise RuntimeError(f"needs vehicle mode, but the board is in {telemetry.mode_name} "
+                           "mode (bench and calibrate run steering open loop): "
+                           "python3 mode.py vehicle")
     if telemetry.host_link_active:
         raise RuntimeError("another program is already sending commands (teleop.py?)")
     if telemetry.faults:
@@ -139,6 +142,16 @@ def require_idle(port: str) -> protocol.Telemetry:
     if problem:
         raise RuntimeError(f"not sending commands: {problem}")
     return telemetry
+
+
+def ensure_vehicle_mode(port: str) -> str:
+    """Switches the board to vehicle mode if it isn't; returns its port (a
+    reboot can move it)."""
+    switch = set_mode(port, protocol.MODE_VEHICLE)
+    if switch.changed:
+        print(f"switched the board from {protocol.mode_name(switch.previous)} to vehicle "
+              "mode (the reboot released the clutches)")
+    return switch.port
 
 
 def run_record(port: str, seconds: float) -> int:
@@ -324,6 +337,8 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     port = args.port or find_port() or "/dev/ttyACM0"
     try:
+        if args.test != "record":
+            port = ensure_vehicle_mode(port)
         if args.test == "record":
             return run_record(port, args.seconds)
         if args.test == "link":

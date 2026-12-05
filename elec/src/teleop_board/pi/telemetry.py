@@ -51,13 +51,16 @@ def telemetry_dict(t: protocol.Telemetry) -> dict:
         "bench_mode": t.bench_mode,
         "clutches_engaged": t.clutches_engaged,
         "status": t.status,
-        "firmware": t.firmware,
+        "mode": t.mode,
+        "mode_name": t.mode_name,
         "protocol_version": t.protocol_version,
     }
 
 
 def format_line(t: protocol.Telemetry) -> str:
     flags = ["BENCH-MODE"] if t.bench_mode else []
+    if t.calibration_mode:
+        flags.append("CALIBRATE-MODE")
     if t.command_active:
         flags.append("CMD")
     if t.clutches_engaged:

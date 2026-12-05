@@ -1,11 +1,10 @@
 #ifndef TUSB_CONFIG_H
 #define TUSB_CONFIG_H
 
-// TinyUSB for the gamepad build only (GAMEPAD_MODE): the native USB port is
-// either a CDC device for the Pi (stdio_usb) or a host for one HID gamepad,
-// switched at run time by src/usb_port.c, so no CFG_TUSB_RHPORT0_MODE. The
-// other builds use pico_stdio_usb's device-only config instead. CFG_TUSB_MCU
-// and CFG_TUSB_OS come from the SDK.
+// TinyUSB: the native USB port is either a CDC device for a host (Pi or
+// Jetson, stdio_usb) or a host for one HID gamepad, switched at run time by
+// src/usb_port.c, so no CFG_TUSB_RHPORT0_MODE. CFG_TUSB_MCU and CFG_TUSB_OS
+// come from the SDK.
 
 #define CFG_TUD_ENABLED 1
 #define CFG_TUH_ENABLED 1

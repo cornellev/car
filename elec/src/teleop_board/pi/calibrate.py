@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """Guided steering sensor calibration.
 
-    python3 calibrate.py steering       # calibration firmware; jog with the arrow keys
+    python3 calibrate.py steering       # calibrate mode; jog with the arrow keys
     python3 calibrate.py steering --write ../src/config.h   # from pi/ in the monorepo
 
-The brake needs no calibration run: the vehicle firmware takes the rest
+The brake needs no calibration run: vehicle mode takes the rest
 reading as 0% and BRAKE_SENSOR_V_HARD_MAX as 100% when the clutches engage.
 
 steering: measures the sensor voltage straight ahead (STEER_SENSOR_V_CENTER,
-kept for reference; every firmware build now takes the wheels as straight
-ahead when the clutches engage) and
-how far each side may turn from it. The sensor is on the motor side of the
+kept for reference; every mode now takes the wheels as straight ahead when
+the clutches engage) and how far each side may turn from it. The sensor is on the motor side of the
 clutch, so its voltage straight ahead can shift when the clutch re-engages:
-re-run this if straight ahead has drifted. Needs the calibration firmware
-(sh flash.sh ~/teleop_board_calibrate.uf2): no throttle, brake held,
-and the clutches engage only when this asks. It releases them, you point the
+re-run this if straight ahead has drifted. It switches the board to calibrate
+mode (no throttle, brake held, the clutches engage only when this asks) and
+back to vehicle mode when it ends, Ctrl+C included; the vehicle must be
+stopped for either switch. It releases the clutches, you point the
 wheels straight, press Enter to engage, then jog with the arrow keys to the
 furthest point to allow on each side, short of the hard stop. Never jog into
 the stop: the clutch slips there and the reading stops meaning anything. Run
@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 import protocol
-from link import VehicleLink, find_port
+from link import VehicleLink, find_port, temporary_mode
 
 FRESH_S = 0.5          # telemetry older than this is ignored
 SAMPLE_S = 1.5         # averaging window per point (about 30 telemetry frames at 20 Hz)
@@ -52,7 +52,7 @@ ENGAGE_SETTLE_S = 0.5  # after the clutch engages, before reading straight ahead
 SENSOR_V_MIN = 0.1
 SENSOR_V_MAX = 3.2
 
-# Steering jog: the calibration firmware's step rate is the commanded angle's
+# Steering jog: calibrate mode's step rate is the commanded angle's
 # share of STEER_ANGLE_MAX_DEG times CALIBRATE_STEER_MAX_STEPS_PER_S (500
 # steps/s, about 112 deg/s, a cap in the firmware), so these fractions of it
 # are the jog speeds.
@@ -214,7 +214,7 @@ class Jog:
         self.direction, self.repeating = 0, False
 
     def fraction(self, now: float, selected: float) -> float:
-        """Signed share of the calibration firmware's full steering rate to command."""
+        """Signed share of calibrate mode's full steering rate to command."""
         if now > self._until:
             self.stop()
         if self.direction == 0:
@@ -232,10 +232,10 @@ STEER_STEPS = [
 def run_steering(port: str, v_per_deg: float) -> Optional[SteeringResult]:
     with VehicleLink(port, send_commands=False) as link:
         telemetry = wait_ready(link)
-    if not telemetry.calibration_firmware:
-        raise RuntimeError("needs the calibration firmware: "
-                           "sh flash.sh ~/teleop_board_calibrate.uf2 "
-                           "(sh flash.sh restores the vehicle firmware afterwards).")
+    if not telemetry.calibration_mode:
+        # main() switches modes; this guards against the board resetting since.
+        raise RuntimeError(f"needs calibrate mode, but the board is in "
+                           f"{telemetry.mode_name} mode (python3 mode.py calibrate)")
     if telemetry.clutches_engaged:
         print("The clutches are engaged. Continuing releases them: the steering wheel "
               "turns freely\nand the brake pedal is let go. Press Enter to continue "
@@ -245,7 +245,7 @@ def run_steering(port: str, v_per_deg: float) -> Optional[SteeringResult]:
     import curses  # windows-curses on Windows (requirements.txt)
 
     with VehicleLink(port, send_hz=20) as link:
-        # Steering 0 is a zero jog rate. The calibration firmware never applies
+        # Steering 0 is a zero jog rate. Calibrate mode never applies
         # throttle or drives the brake, and engages the clutches only on request.
         link.set_command(0.0, 0.0, 0.0)
         link.set_clutches(False)
@@ -259,7 +259,7 @@ def run_steering(port: str, v_per_deg: float) -> Optional[SteeringResult]:
             raise RuntimeError("the RP2040 isn't accepting commands, or won't release "
                                "the clutches")
 
-        print("CALIBRATION FIRMWARE: the jog has no travel limits. Watch the wheels, stop\n"
+        print("CALIBRATE MODE: the jog has no travel limits. Watch the wheels, stop\n"
               "short of the hard stops, keep the e-stop in reach.\n\n"
               "The clutches are released. Point the wheels STRAIGHT AHEAD by hand, then\n"
               "press Enter to engage them (Ctrl+C to quit).")
@@ -312,7 +312,7 @@ def steering_jog(screen, curses, link: VehicleLink, zero_v: float,
         t = fresh(link)
         screen.erase()
         step = STEER_STEPS[len(readings)][1]
-        put(0, "Steering limits (calibration firmware, open loop, NO travel limits)",
+        put(0, "Steering limits (calibrate mode, open loop, NO travel limits)",
             curses.A_BOLD)
         put(2, step + ".", curses.A_BOLD)
         put(3, "Hold Left/Right (or A/D) to jog, tap to nudge   +/- speed   Enter record   Q quit")
@@ -328,7 +328,7 @@ def steering_jog(screen, curses, link: VehicleLink, zero_v: float,
             put(6, f"sensor {t.steering_volts:.3f} V   {angle:+6.1f} deg from straight "
                    "(sign not known until both sides are recorded)")
             if not t.clutches_engaged:
-                put(7, "CLUTCHES RELEASED - reset the RP2040 and start again", curses.A_REVERSE)
+                put(7, "CLUTCHES RELEASED - quit (Q) and run this again", curses.A_REVERSE)
         for row, (name, volts) in enumerate(readings.items(), start=9):
             put(row, f"{name:<7} {volts:.3f} V")
         put(13, message)
@@ -395,7 +395,9 @@ def main(argv: list[str]) -> int:
     port = args.port or find_port() or "/dev/ttyACM0"
     protocol_values: dict[str, float] = {}
     try:
-        result = run_steering(port, args.v_per_deg)
+        # Back to vehicle mode however this ends (the reboot releases the clutches).
+        with temporary_mode(port, protocol.MODE_CALIBRATE) as switch:
+            result = run_steering(switch.port, args.v_per_deg)
         if result is None:
             print("cancelled")
             return 1
@@ -403,7 +405,7 @@ def main(argv: list[str]) -> int:
         for problem in problems:
             print(f"PROBLEM: {problem}")
         if problems:
-            print("Nothing written. Reset the RP2040 and run this again.")
+            print("Nothing written. Run this again.")
             return 1
         if result.return_deg is not None and abs(result.return_deg) > RETURN_WARN_DEG:
             print(f"WARNING: straight ahead again read {result.return_deg:+.1f} deg "
@@ -442,9 +444,8 @@ def main(argv: list[str]) -> int:
             with open(PROTOCOL_PY, "w", encoding="utf-8", newline="") as file:
                 file.write(update_protocol(text, protocol_values))
             print(f"updated {PROTOCOL_PY}")
-    print("\nThe clutches stay engaged (run this again to redo it; it releases them "
-          "first).\nRestore the vehicle firmware: sh flash.sh")
-    print("Then rebuild and flash. Set STEER_CALIBRATED to 1 once the gear and "
+    print("\nThe board is back in vehicle mode (run this again to redo it).")
+    print("Rebuild and flash the firmware. Set STEER_CALIBRATED to 1 once the gear and "
           "step-sign values are also confirmed (firmware README, Calibration).")
     return 0
 

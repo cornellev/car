@@ -3,8 +3,8 @@
 
 #include <stdint.h>
 
-// GAMEPAD_MODE: turns the USB gamepad into the same command, failsafe and
-// clutch messages teleop.py sends the bench firmware, and hands them straight
+// Turns a gamepad on J11 into the messages teleop.py would send for the
+// current mode (drive, failsafe, trim, clutch, mode) and hands them straight
 // to vehicle_accept_packet().
 void gamepad_control_init(void);
 // Call every control loop, before vehicle_update().

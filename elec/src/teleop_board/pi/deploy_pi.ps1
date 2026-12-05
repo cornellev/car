@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Copies these scripts (the pi folder this lives in) and optionally the firmware UF2s from this PC to the Pi.
+Copies these scripts (the pi folder this lives in) and optionally the firmware UF2 from this PC to the Pi.
 
 .DESCRIPTION
 Uses the tar, scp and ssh that ship with Windows 10/11. Text files are converted
@@ -18,13 +18,13 @@ param(
     [string]$User = "cev",
     # Relative to the Pi user's home directory.
     [string]$RemoteDir = "teleop-pi",
-    # Also copy the four firmware UF2s (teleop_board, _bench, _calibrate, _gamepad) to the Pi's home directory (where flash.sh looks).
+    # Also copy the firmware, teleop_board.uf2 (one UF2 for every mode), to the Pi's home directory (where flash.sh looks).
     [switch]$Firmware,
-    # Default: the monorepo build, elec\build\src (each UF2 in its <variant>\ folder).
+    # Default: the monorepo build, elec\build\src (the UF2 is in its teleop_board\ folder).
     [string]$FirmwareDir,
     # Run setup.sh on the Pi after copying.
     [switch]$Setup,
-    # Flash the normal firmware after copying (implies -Firmware).
+    # Flash the firmware after copying (implies -Firmware).
     [switch]$Flash
 )
 
@@ -43,12 +43,9 @@ function Invoke-Native([string]$what, [scriptblock]$command) {
 
 $firmwareFiles = @()
 if ($Firmware) {
-    foreach ($variant in "teleop_board", "teleop_board_bench", "teleop_board_calibrate",
-                         "teleop_board_gamepad") {
-        $path = Join-Path $FirmwareDir "$variant\$variant.uf2"
-        if (-not (Test-Path $path)) { throw "missing $path (build the firmware, or pass -FirmwareDir)" }
-        $firmwareFiles += $path
-    }
+    $path = Join-Path $FirmwareDir "teleop_board\teleop_board.uf2"
+    if (-not (Test-Path $path)) { throw "missing $path (build the firmware, or pass -FirmwareDir)" }
+    $firmwareFiles += $path
 }
 
 # Stage a copy with LF line endings, without caches or a local venv.

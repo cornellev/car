@@ -2,10 +2,10 @@
 
 Keyboard and gamepad teleoperation client for the teleop board, the RP2040
 vehicle controller whose firmware is the folder above this one
-(`elec/src/teleop_board`). Speaks its USB CDC protocol, version 4 (see
+(`elec/src/teleop_board`). Speaks its USB CDC protocol, version 5 (see
 [Protocol](#protocol)).
 
-## Setup (Raspberry Pi OS)
+## Setup (Raspberry Pi OS, or a Jetson)
 
 ```sh
 sh setup.sh            # venv, requirements, dialout/input groups, unit tests
@@ -14,32 +14,78 @@ sh setup.sh            # venv, requirements, dialout/input groups, unit tests
 
 If it adds you to a group, log out and back in before using the serial port.
 
-## Flashing the RP2040 from the Pi
+The scripts are plain Python 3 with pyserial (plus evdev for a controller on
+Linux), with nothing specific to the Raspberry Pi, so they run the same on an
+NVIDIA Jetson or any other Linux machine: the RP2040 shows up as
+`/dev/ttyACM*` and is found by its USB vendor ID. On Ubuntu-based images
+(Jetson Linux) install `python3-venv` first if `setup.sh` can't create the
+venv, and if ModemManager is running, stop it or tell it to ignore the RP2040
+(it probes new `/dev/ttyACM*` ports, and the port reappears on every mode
+switch).
 
-The firmware builds to `elec/build/src/<variant>/<variant>.uf2`, one per
-variant: `teleop_board` (vehicle), `teleop_board_bench`,
-`teleop_board_calibrate` and `teleop_board_gamepad`. Copy them to the Pi's
-home directory (`deploy_pi.ps1 -Firmware`, or
+## Firmware and modes
+
+There is one firmware, `teleop_board.uf2`, built to
+`elec/build/src/teleop_board/teleop_board.uf2`. It has three run-time modes:
+
+| Mode | What it does |
+| --- | --- |
+| `vehicle` | Every safety check on. The only mode to drive in; `teleop.py` and `bench.py` use it |
+| `bench` | Bench checks only: throttle interlocks off, steering and brake open loop (see [Bench-only drive](#bench-only-drive-interlocks-off)) |
+| `calibrate` | For `calibrate.py`: no throttle, brake held, steering jog, clutches only when asked |
+
+The board always starts in vehicle mode: at power-up, after a crash or
+watchdog reset, and after flashing. Switching reboots the RP2040 into the new
+mode, which releases both clutches; its serial port drops and comes back
+within a few seconds (usually as the same `/dev/ttyACM*`). The firmware
+refuses to switch while the vehicle may be moving: a wheel above 5 rpm, or
+throttle on within the last 3 s.
+
+```sh
+python3 mode.py                # print the current mode
+python3 mode.py bench          # or vehicle, calibrate; --port, --timeout
+```
+
+`mode.py` keeps asking for 10 s (`--timeout`), then says whether the board
+refused (the vehicle may be moving) or stopped answering. `bench_drive.sh`
+and `calibrate.py` switch modes themselves and switch back to vehicle mode
+when they end, Ctrl+C included; `bench.py` switches to vehicle mode if
+needed. Telemetry reports the mode (byte 46), and `teleop.py` and
+`telemetry.py` show it. If a switch back fails, run `python3 mode.py
+vehicle` or power-cycle the board.
+
+### Flashing the RP2040 from the Pi
+
+Copy the UF2 to the Pi's home directory (`deploy_pi.ps1 -Firmware`, or
 `scp elec/build/src/teleop_board/teleop_board.uf2 cev@<pi>:~/`), then:
 
 ```sh
-sh flash.sh            # ~/teleop_board.uf2; or: sh flash.sh path/to/firmware.uf2
+sh flash.sh            # ~/teleop_board.uf2; or: sh flash.sh path/to/teleop_board.uf2
 ```
 
 It reboots the RP2040 into BOOTSEL over USB, copies the file and waits for it
-to restart. Rebooting releases both clutches.
+to restart, in vehicle mode. Rebooting releases both clutches. Run from the
+monorepo with no `~/teleop_board.uf2`, it flashes the build in
+`elec/build/src/teleop_board/`.
 
-The gamepad bench firmware flashes and flashes back the same way:
+### A gamepad straight on the board (no Pi)
 
-```sh
-sh flash.sh ~/teleop_board_gamepad.uf2   # then swap J11 to the controller
-sh flash.sh                              # J11 back on the Pi: normal firmware
-```
+The RP2040's USB port, J11, takes either a host (the Pi or a Jetson, as a
+serial port) or a wired DualShock 4 / DualSense controller, and tells them
+apart by itself; moving the cable takes a moment to be picked up. With a
+controller on J11 the board drives itself the way `teleop.py` does in the
+mode it's in:
 
-It looks for the Pi and a controller in turn, so with the Pi on J11 it comes up
-as the usual serial port (and works with `teleop.py`), and with a controller on
-J11 the controller drives it. Moving the cable takes up to about 2 s to be
-picked up. `deploy_pi.ps1 -Firmware` copies it along with the other UF2s.
+- Vehicle mode: closed-loop steering from the left stick, right trigger speed
+  up to the speed limit (D-pad up/down, starting at 1 mph), left trigger
+  brake, D-pad left/right steering trim, Options arms, Circle disarms.
+- Bench mode: the bench mapping below (right stick = brake motor rate, Share
+  toggles the clutches), with the same bench precautions.
+- Holding Circle + Triangle for 3 s while disarmed switches vehicle <-> bench
+  (calibrate -> vehicle). Three short buzzes mean the board refused: the car
+  may be moving.
+- Lightbar: red armed; disarmed, blue in vehicle mode, amber in bench mode,
+  green in calibrate mode.
 
 ## Bench checks
 
@@ -50,18 +96,19 @@ python3 bench.py hold                  # engage clutches, hold steering 6 s
 python3 bench.py steer --delta 5       # steer 5 deg left of where it is, then back
 ```
 
+`link`, `hold` and `steer` need vehicle mode (closed-loop steering) and
+switch the board to it first if it's in bench or calibrate mode.
+
 ### Bench-only drive (interlocks off)
 
 To check the throttle output with a multimeter and watch the steering motor
-turn before the brake and steering are mechanically complete, copy
-`teleop_board.uf2` and `teleop_board_bench.uf2` to `~` (or run it from the
-monorepo, where it finds them in `elec/build/src/`) and run:
+turn before the brake and steering are mechanically complete, run:
 
 ```sh
-sh bench_drive.sh      # asks you to type BENCH, then starts teleop.py
+sh bench_drive.sh      # asks you to type BENCH, then starts teleop.py in bench mode
 ```
 
-It flashes `teleop_board_bench.uf2`: throttle ignores calibration,
+It switches the board to bench mode: throttle ignores calibration,
 sensor and fault interlocks (brake above 5% and the comms timeout still cut
 it), and the steering motor runs open loop: stick deflection sets its speed and
 direction, up to `BENCH_STEER_MAX_STEPS_PER_S` (2000 steps/s, set in the
@@ -73,22 +120,22 @@ Once the brake sensor reads 0.1 V above where it sat while the clutches were
 released, it also stops pushing if the pressure stops rising (the firmware's
 high-watermark filter; the brake line shows `AT LIMIT`), and it never pushes
 more than 30,000 motor steps (`BRAKE_PUSH_MAX_STEPS`) past where the clutches
-engaged. The bench
-firmware doesn't calibrate the brake, so its brake reads 0% (and
+engaged. Bench mode doesn't calibrate the brake, so its brake reads 0% (and
 UNCALIBRATED); watch the volts.
 The left trigger doesn't move it on the bench, and neither do the keyboard
 brake keys. Pushing the right stick past 5% cuts throttle. Teleop starts with
 a 10 mph ceiling and 1 mph D-pad steps: arm with Start, raise the limit with
 D-pad up, and the right trigger sets PWM duty (GPIO2/3 duty = speed / 10 mph).
-The screen shows `BENCH FIRMWARE`. Back/Share/- (or K on the keyboard)
+The screen shows `BENCH MODE`. Back/Share/- (or K on the keyboard)
 toggles the clutches; the `clutches` line shows what the firmware is driving.
-They engage with the first command as usual, and only the bench firmware
-accepts the toggle. Quitting (Q, Ctrl+C or an SSH drop)
-reflashes the normal firmware. Wheels off the ground, steering and brake
-motors uncoupled, e-stop within reach; never drive on it.
+They engage with the first command as usual, and only bench mode
+accepts the toggle. Quitting (Q, Ctrl+C or an SSH drop) switches back to
+vehicle mode (logged to `~/bench_drive_restore.log`; it waits out the
+firmware's 3 s refusal after throttle). Wheels off the ground, steering and
+brake motors uncoupled, e-stop within reach; never drive on it.
 
 Each bench check prints PASS/FAIL lines. `link`, `hold` and `steer` engage the clutches
-until the RP2040 is reset, and command the angle the wheel is already at (never
+until the RP2040 is reset (or switches mode), and command the angle the wheel is already at (never
 0), so a calibrated steering axis never swings to center on its own. `steer`
 asks for confirmation; `--yes` skips it.
 
@@ -125,11 +172,11 @@ controller isn't found (`sudo usermod -aG input "$USER"`).
 ## Calibration
 
 ```sh
-python3 calibrate.py steering    # calibration firmware: limits each side of straight ahead
+python3 calibrate.py steering    # calibrate mode: limits each side of straight ahead
 ```
 
 The brake needs no calibration run: when the clutches engage on the first
-command, the vehicle firmware takes the rest reading as 0% and 0.42 V
+command, the firmware (in vehicle mode) takes the rest reading as 0% and 0.42 V
 (`BRAKE_FULL_V`) as 100%, then measures its travel by itself: it pushes
 until the pressure reaches 0.42 V and releases to 7,000 steps short of that,
 the release floor just short of the bite, so braking doesn't cross the free
@@ -144,9 +191,10 @@ this folder in the monorepo, `--write ../src/config.h` sets them in place
 (and in this folder's `protocol.py`). It doesn't set `STEER_CALIBRATED` or
 the step sign.
 
-- `steering` needs the calibration firmware
-  (`sh flash.sh ~/teleop_board_calibrate.uf2`): no throttle, brake
-  never driven, and the clutches engage only when the script asks. It runs on
+- `steering` switches the board to calibrate mode (no throttle, brake
+  never driven, and the clutches engage only when the script asks) and back
+  to vehicle mode when it ends, Ctrl+C included; the vehicle must be stopped
+  for both switches. It runs on
   the keyboard of whatever terminal it's in (not the game controller), so use
   one where you can see the wheels. It releases the clutches (asking first if
   they're engaged); point the wheels straight by hand and press Enter (it
@@ -155,20 +203,20 @@ the step sign.
   by the firmware), to the furthest point to allow on each side, short of the
   hard stop, and back to straight, pressing Enter at each. The jog has no
   travel limits; watch the wheels. It also says if `STEER_STEP_SIGN` needs
-  flipping. Run it again to redo it; no reflash needed. Restore the vehicle
-  firmware afterwards with `sh flash.sh` (`teleop.py` and `bench.py` refuse
-  to run on the calibration firmware).
+  flipping. Run it again to redo it. If it couldn't switch back, run
+  `python3 mode.py vehicle` or power-cycle the board (`teleop.py` refuses to
+  drive in calibrate mode, and `bench.py` switches to vehicle mode itself).
 
-Every firmware build takes the wheels as straight ahead when the clutches
-engage (the vehicle firmware once per reset, on the first command; the bench
-firmware on each engage), so `teleop.py` asks you to point the wheels
+Every mode takes the wheels as straight ahead when the clutches
+engage (vehicle mode once per reset, on the first command; bench mode on
+each engage), so `teleop.py` asks you to point the wheels
 straight before its first command whenever the clutches are released.
 
 `teleop.py --monitor` also sends no commands, so the RP2040 never engages its clutches and the
 steering wheel and brake pedal can be moved by hand while it shows each raw
 sensor voltage. Enter the readings in the CALIBRATION block of the firmware's
 `src/config.h`; the firmware README walks through it. Until an axis is marked
-calibrated (on the bench firmware, steering also until zeroed) the screen shows `UNCALIBRATED (not driven)` and that stepper never
+calibrated (in bench mode, steering also until zeroed) the screen shows `UNCALIBRATED (not driven)` and that stepper never
 moves. A latched overtravel or no-progress fault shows as `AXIS FAULT`; reset
 the RP2040 to clear it.
 
@@ -185,9 +233,9 @@ mode) and Switch Pro controllers.
 | Start / Options / + | Arm. Only works with the right trigger released |
 | Right face button (B / Circle / Nintendo A) | Disarm: speed forced to 0 until re-armed |
 | D-pad up / down | Raise / lower speed limit by 1 mph (`--speed-step`; starts at 1 mph, max `--max-speed`) |
-| D-pad left / right | Steering trim: each press moves straight ahead 0.5° that way (the wheels follow, and the limits move with it), up to ±10°. Works disarmed. Cleared when the RP2040 resets (bench firmware: also on each clutch engage). Keyboard: [ / ] |
-| Back / Share / - | Bench firmware only: toggle the clutches (engaged ↔ released). Keyboard: K |
-| Right stick, up/down | Bench firmware only: brake motor speed, open loop. Up = toward applied, down = toward released, centered stops |
+| D-pad left / right | Steering trim: each press moves straight ahead 0.5° that way (the wheels follow, and the limits move with it), up to ±10°. Works disarmed. Cleared when the RP2040 resets (bench mode: also on each clutch engage). Keyboard: [ / ] |
+| Back / Share / - | Bench mode only: toggle the clutches (engaged ↔ released). Keyboard: K |
+| Right stick, up/down | Bench mode only: brake motor speed, open loop. Up = toward applied, down = toward released, centered stops |
 | Keyboard SPACE / Q | Disarm / quit |
 
 Use `--invert-steering` if the wheels turn the wrong way. The client starts disarmed. It disarms automatically if the controller
@@ -221,13 +269,14 @@ speed 0 and full brake, Q quits.
 
 - The port is opened at 115200 with DTR asserted. Never open it at 1200 baud:
   that reboots the RP2040 into BOOTSEL.
-- Firmware older than protocol version 4 isn't understood: its frames show up
+- Firmware older than protocol version 5 isn't understood: its frames show up
   as `bad` or `ignored` in teleop's counters and no telemetry arrives
   (`telemetry.py` says so while waiting). Reflash it.
+  That includes the four separate UF2s from before modes (version 4).
 
 ## Protocol
 
-Version 4, the same framing as the merceves board. Each frame is
+Version 5, the same framing as the merceves board. Each frame is
 COBS-encoded and ends in one `0x00` byte; decoded it is `[type u8][payload]`.
 Multi-byte values are little-endian and floats are IEEE-754 `f32`. There is
 no checksum, sequence number or header: USB checks every packet, and each type
@@ -240,10 +289,11 @@ Pi to board:
 
 | Type | Name | Payload |
 | --- | --- | --- |
-| `0x01` | DRIVE | 12 bytes: `f32` steering angle, degrees, + = left; `f32` speed, m/s, ≥ 0 (no reverse); `f32` brake, fraction 0..1 of full (bench firmware: signed -1..1 open-loop motor rate, negative toward released). Non-finite values make the firmware drop the frame |
+| `0x01` | DRIVE | 12 bytes: `f32` steering angle, degrees, + = left; `f32` speed, m/s, ≥ 0 (no reverse); `f32` brake, fraction 0..1 of full (bench mode: signed -1..1 open-loop motor rate, negative toward released). Non-finite values make the firmware drop the frame |
 | `0x03` | FAILSAFE | 1 byte: `u8` reason, 1 = operator controller lost. Same braking as a timeout, but keeps the link alive |
-| `0x04` | CLUTCH | 1 byte: `u8` 0 release, 1 engage. Bench and calibration firmware only; doesn't keep the link alive |
+| `0x04` | CLUTCH | 1 byte: `u8` 0 release, 1 engage. Bench and calibrate modes only; doesn't keep the link alive |
 | `0x05` | STEER_TRIM | 4 bytes: `f32` step in degrees, + = left, applied once. Doesn't keep the link alive |
+| `0x06` | MODE | 1 byte: `u8` mode, 0 vehicle, 1 bench, 2 calibrate. The board reboots into it at once (the serial port drops and comes back). Ignored, with no reply, if the mode is invalid or already running, or the vehicle may be moving. Neither engages the clutches nor keeps the link alive; `link.set_mode()` sends it and waits for telemetry in the new mode |
 
 Any DRIVE or FAILSAFE keeps the link alive; after 500 ms without one the
 firmware goes to failsafe. The scripts work in mph and percent and convert at
@@ -263,7 +313,7 @@ payload, after the type byte:
 | 34 | `f32` | steering sensor, volts |
 | 38 | `f32` | brake sensor, volts |
 | 42 | `i32` | brake motor steps past where the clutches engaged (+ = applying) |
-| 46 | `u8` | firmware build: 0 vehicle, 1 bench, 2 calibrate, 3 gamepad |
+| 46 | `u8` | mode: 0 vehicle, 1 bench, 2 calibrate (status bit `0x4000` is also set in bench mode) |
 | 47 | `u8` | protocol version (4) |
 
 The screens show the brake and throttle in %, the speed in mph and the
@@ -276,7 +326,8 @@ units.
 python3 -m unittest -v
 ```
 
-Tests that import `link.py` skip without pyserial. `test_calibrate` also
+Tests that import `link.py` skip without pyserial. `test_mode` switches modes
+against a fake board whose serial port drops and comes back. `test_calibrate` also
 checks `--write` against `../src/config.h` when the firmware is alongside.
 
 ## Running on Windows
@@ -297,12 +348,14 @@ PlayStation and Switch Pro controllers need Steam Input or DS4Windows.
 
 The shell scripts have PowerShell versions (run with
 `powershell -ExecutionPolicy Bypass -File <script>` if scripts are blocked).
-They use the UF2s in the monorepo's `elec\build\src\<variant>\` by default:
+`flash.ps1` uses the UF2 in the monorepo's `elec\build\src\teleop_board\` by
+default:
 
 ```powershell
-.\flash.ps1                 # or: .\flash.ps1 -Uf2 path\to\firmware.uf2
-.\bench_drive.ps1           # type BENCH; reflashes the normal firmware on quit
+.\flash.ps1                 # or: .\flash.ps1 -Uf2 path\to\teleop_board.uf2
+.\bench_drive.ps1           # type BENCH; switches back to vehicle mode on quit
+.\.venv\Scripts\python.exe mode.py bench   # or vehicle, calibrate
 ```
 
-Quit `bench_drive.ps1` with Q or Ctrl+C; closing the window skips the restore,
-so run `.\flash.ps1` afterwards if that happens.
+Quit `bench_drive.ps1` with Q or Ctrl+C; closing the window skips the switch
+back, so run `mode.py vehicle` (or power-cycle the board) if that happens.

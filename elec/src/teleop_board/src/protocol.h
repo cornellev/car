@@ -13,20 +13,22 @@
 #include <stdint.h>
 
 // Payload bytes after the type byte.
-#define PROTO_VERSION 4u  // in telemetry; 4 = COBS framing, SI floats
+#define PROTO_VERSION 5u  // in telemetry; 4 = COBS framing, SI floats; 5 = modes (byte 46, MODE)
 #define PROTO_DRIVE_PAYLOAD \
     12u  // f32 steering deg (+ = left), f32 speed m/s, f32 brake 0..1 (bench: -1..1 rate)
-#define PROTO_FAILSAFE_PAYLOAD 1u  // uint8 reason (1 = operator controller lost)
-#define PROTO_CLUTCH_PAYLOAD   1u  // uint8 0 = release, 1 = engage (bench and calibration firmware)
+#define PROTO_FAILSAFE_PAYLOAD   1u   // uint8 reason (1 = operator controller lost)
+#define PROTO_CLUTCH_PAYLOAD     1u   // uint8 0 = release, 1 = engage (bench and calibration mode)
 #define PROTO_STEER_TRIM_PAYLOAD 4u   // f32 degrees to shift 0 deg, + = left
+#define PROTO_MODE_PAYLOAD       1u   // uint8 MODE_* (src/mode.h)
 #define PROTO_TELEMETRY_PAYLOAD  48u  // layout in README.md
 #define PROTO_MAX_PAYLOAD        PROTO_TELEMETRY_PAYLOAD
 
 #define PROTO_TYPE_DRIVE      0x01u  // host: steering deg, speed m/s, brake fraction
 #define PROTO_TYPE_TELEMETRY  0x02u  // board, TELEMETRY_HZ
 #define PROTO_TYPE_FAILSAFE   0x03u  // host asks for failsafe braking (payload: reason)
-#define PROTO_TYPE_CLUTCH     0x04u  // bench and calibration firmware only: engage/release
+#define PROTO_TYPE_CLUTCH     0x04u  // bench and calibration mode only: engage/release
 #define PROTO_TYPE_STEER_TRIM 0x05u  // shift steering 0 deg (payload: f32 degree step)
+#define PROTO_TYPE_MODE       0x06u  // reboot into a mode, only when stopped (payload: u8)
 
 // Worst-case COBS size of n bytes, without the trailing 0x00 (cobs.hpp's max_encoded_size).
 #define PROTO_COBS_MAX(n) ((n) + (n) / 254u + 1u)

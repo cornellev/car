@@ -10,9 +10,7 @@
 #include "pico/stdio.h"
 #include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
-#if GAMEPAD_MODE
 #include "usb_port.h"
-#endif
 
 static uint32_t stepper_rates[30];
 static uint16_t throttle_wrap;
@@ -24,10 +22,8 @@ static void gpio_output(uint pin, bool initial_value) {
 }
 
 void hal_init(void) {
-#if GAMEPAD_MODE
     // stdio_usb expects TinyUSB's device stack to be up already.
     usb_port_init();
-#endif
     stdio_init_all();
     adc_init();
     adc_gpio_init(PIN_ADC_BRAKE);

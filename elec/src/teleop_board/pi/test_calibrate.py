@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import unittest
 
@@ -91,12 +93,12 @@ class JogTest(unittest.TestCase):
 
 
 class FakeLink:
-    """Telemetry-only VehicleLink stand-in for the firmware checks."""
+    """Telemetry-only VehicleLink stand-in for the mode checks."""
 
-    def __init__(self, firmware, clutches_engaged=False):
+    def __init__(self, mode, clutches_engaged=False):
         status = protocol.STATUS_CLUTCHES_ENGAGED if clutches_engaged else 0
         self.telemetry = protocol.Telemetry(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, status,
-                                            1.2, 0.4, firmware=firmware)
+                                            1.2, 0.4, mode=mode)
         self.error = None
 
     def __call__(self, *args, **kwargs):
@@ -113,18 +115,69 @@ class FakeLink:
 
 
 @unittest.skipIf(calibrate is None, "pyserial not installed")
-class SteeringFirmwareTest(unittest.TestCase):
+class SteeringModeTest(unittest.TestCase):
     def setUp(self):
         self.real_link = calibrate.VehicleLink
 
     def tearDown(self):
         calibrate.VehicleLink = self.real_link
 
-    def test_refuses_vehicle_and_bench_firmware(self):
-        for build in (protocol.FIRMWARE_VEHICLE, protocol.FIRMWARE_BENCH):
-            calibrate.VehicleLink = FakeLink(build)
-            with self.assertRaisesRegex(RuntimeError, "calibration firmware"):
+    def test_refuses_vehicle_and_bench_mode(self):
+        for mode in (protocol.MODE_VEHICLE, protocol.MODE_BENCH):
+            calibrate.VehicleLink = FakeLink(mode)
+            with self.assertRaisesRegex(RuntimeError, "needs calibrate mode"):
                 calibrate.run_steering("fake", SLOPE)
+
+
+@unittest.skipIf(calibrate is None, "pyserial not installed")
+class MainSwitchesModeTest(unittest.TestCase):
+    """main() runs the calibration in calibrate mode and returns to vehicle
+    mode afterwards, also when it's interrupted."""
+
+    def setUp(self):
+        self.real = calibrate.temporary_mode, calibrate.run_steering, calibrate.find_port
+        self.events = []
+        events = self.events
+
+        class Switch:
+            port = "/dev/ttyACM1"
+
+        class FakeTemporaryMode:
+            def __init__(self, port, mode):
+                events.append(("switch", port, mode))
+
+            def __enter__(self):
+                return Switch()
+
+            def __exit__(self, *exc):
+                events.append(("restore",))
+                return False
+
+        calibrate.temporary_mode = FakeTemporaryMode
+        calibrate.find_port = lambda: "/dev/ttyACM0"
+
+    def tearDown(self):
+        calibrate.temporary_mode, calibrate.run_steering, calibrate.find_port = self.real
+
+    def test_cancel_runs_in_calibrate_mode_and_restores(self):
+        def run_steering(port, v_per_deg):
+            self.events.append(("run", port))
+            return None
+
+        calibrate.run_steering = run_steering
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(calibrate.main(["steering"]), 1)
+        self.assertEqual(self.events, [("switch", "/dev/ttyACM0", protocol.MODE_CALIBRATE),
+                                       ("run", "/dev/ttyACM1"), ("restore",)])
+
+    def test_ctrl_c_restores(self):
+        def run_steering(port, v_per_deg):
+            raise KeyboardInterrupt
+
+        calibrate.run_steering = run_steering
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(calibrate.main(["steering"]), 1)
+        self.assertEqual(self.events[-1], ("restore",))
 
 
 @unittest.skipIf(calibrate is None, "pyserial not installed")

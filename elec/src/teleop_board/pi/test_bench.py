@@ -1,9 +1,12 @@
+import contextlib
+import io
 import unittest
 
 import protocol
 
 try:
     import bench
+    import link
 except ImportError:  # pyserial missing; link.py imports it
     bench = None
 
@@ -53,6 +56,62 @@ class SteeringProblemTest(unittest.TestCase):
     def test_uncalibrated_steering_never_moves(self):
         status = self.OK | protocol.STATUS_STEER_UNCALIBRATED
         self.assertIsNone(bench.steering_problem(self.status_telemetry(-158.7, status)))
+
+
+class FakeLink:
+    """Listen-only VehicleLink stand-in returning fixed telemetry."""
+
+    def __init__(self, telemetry):
+        self.telemetry = telemetry
+        self.error = None
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def latest_telemetry(self):
+        return self.telemetry, 0.0
+
+
+@unittest.skipIf(bench is None, "pyserial not installed")
+class ModeTest(unittest.TestCase):
+    def setUp(self):
+        self.real = bench.VehicleLink, bench.set_mode
+
+    def tearDown(self):
+        bench.VehicleLink, bench.set_mode = self.real
+
+    def test_require_idle_needs_vehicle_mode(self):
+        ok = protocol.STATUS_STEER_SENSOR_OK
+        for mode in (protocol.MODE_BENCH, protocol.MODE_CALIBRATE):
+            t = protocol.Telemetry(**{**telemetry().__dict__, "status": ok, "mode": mode})
+            bench.VehicleLink = FakeLink(t)
+            with self.assertRaisesRegex(RuntimeError, "needs vehicle mode"):
+                bench.require_idle("fake")
+        t = protocol.Telemetry(**{**telemetry().__dict__, "status": ok,
+                                  "mode": protocol.MODE_VEHICLE})
+        bench.VehicleLink = FakeLink(t)
+        self.assertIs(bench.require_idle("fake"), t)
+
+    def test_switches_to_vehicle_mode_and_follows_the_port(self):
+        calls = []
+
+        def set_mode(port, mode):
+            calls.append((port, mode))
+            t = protocol.Telemetry(**{**telemetry().__dict__, "mode": mode})
+            return link.ModeSwitch("/dev/ttyACM1", t, protocol.MODE_BENCH)
+
+        bench.set_mode = set_mode
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(bench.ensure_vehicle_mode("/dev/ttyACM0"), "/dev/ttyACM1")
+        self.assertIn("from bench to vehicle mode", output.getvalue())
+        self.assertEqual(calls, [("/dev/ttyACM0", protocol.MODE_VEHICLE)])
 
 
 @unittest.skipIf(bench is None, "pyserial not installed")

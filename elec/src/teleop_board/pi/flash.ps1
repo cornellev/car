@@ -5,14 +5,14 @@ Flash the RP2040 from Windows (the flash.sh equivalent).
 .DESCRIPTION
 Reboots the board into BOOTSEL over USB (1200-baud touch), copies the UF2 to
 the RPI-RP2 drive and waits for the firmware to come back. Rebooting releases
-both clutches.
+both clutches, and the board starts in vehicle mode (mode.py switches modes).
 
 .EXAMPLE
 .\flash.ps1
-.\flash.ps1 -Uf2 ..\..\..\build\src\teleop_board_bench\teleop_board_bench.uf2
+.\flash.ps1 -Uf2 path\to\teleop_board.uf2
 #>
 param(
-    # Default: the vehicle firmware in the monorepo build, elec\build\src\teleop_board.
+    # Default: the firmware in the monorepo build, elec\build\src\teleop_board\teleop_board.uf2.
     [string]$Uf2,
     # Default: the RP2040's COM port, found by its USB vendor ID.
     [string]$Port
@@ -67,4 +67,4 @@ Write-Host "copying $(Split-Path $Uf2 -Leaf) to $drive"
 Copy-Item $Uf2 "$drive\"
 $Port = Wait-For { Find-Rp2040Port } 15
 if (-not $Port) { throw "firmware didn't come back as a COM port" }
-Write-Host "flashed; RP2040 running again on $Port (clutches released)"
+Write-Host "flashed; RP2040 running again on $Port in vehicle mode (clutches released)"

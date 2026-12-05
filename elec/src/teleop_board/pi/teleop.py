@@ -29,18 +29,18 @@ GAMEPAD_HELP = [
     "Right trigger: throttle   Left stick: steer   Left trigger: brake (overrides throttle)",
     "Start: arm (throttle released)   B/Circle: disarm   D-pad up/down: speed limit",
     f"D-pad left/right: steering trim ({STEER_TRIM_STEP_DEG:g} deg per press)",
-    "Back/Share: toggle clutches (bench firmware)   Keyboard: SPACE disarm   Q quit",
-    "Bench firmware: right stick up/down runs the brake motor toward applied/released",
+    "Back/Share: toggle clutches (bench mode)   Keyboard: SPACE disarm   Q quit",
+    "Bench mode: right stick up/down runs the brake motor toward applied/released",
 ]
 KEYBOARD_HELP = [
     "Up/W faster  Down/S slower  Left/A Right/D steer  C center",
     "B brake +10%  V brake -10%  SPACE stop (speed 0, full brake)  Q quit",
-    f"[ ] steering trim left/right ({STEER_TRIM_STEP_DEG:g} deg)   K toggle clutches (bench firmware)",
+    f"[ ] steering trim left/right ({STEER_TRIM_STEP_DEG:g} deg)   K toggle clutches (bench mode)",
 ]
 
 
 def format_telemetry(t: protocol.Telemetry) -> list[str]:
-    # The bench firmware blocks throttle only for brake commands above 5% and
+    # Bench mode blocks throttle only for brake commands above 5% and
     # the comms timeout, not for sensor faults or calibration.
     blocked = "" if t.bench_mode else ", throttle blocked"
 
@@ -48,14 +48,14 @@ def format_telemetry(t: protocol.Telemetry) -> list[str]:
         text = f"sensor {volts:5.3f} V " + ("ok" if ok else f"FAULT ({axis} held{blocked})")
         if not calibrated:
             if axis == "steering":
-                # Bench firmware: steering also reads uncalibrated until
+                # Bench mode: steering also reads uncalibrated until
                 # zeroed after the clutches engage.
                 text += f"   NOT ZEROED/UNCALIBRATED (not driven{blocked})"
             elif t.bench_mode:
-                # The bench firmware never calibrates the brake (open loop).
+                # Bench mode never calibrates the brake (open loop).
                 text += "   UNCALIBRATED (bench: open loop, % not used)"
             else:
-                # Vehicle firmware: before the first command, or the brake
+                # Vehicle mode: before the first command, or the brake
                 # scale failed (see the faults).
                 text += "   UNCALIBRATED (throttle blocked)"
         if at_limit and axis == "brake":
@@ -79,8 +79,11 @@ def format_telemetry(t: protocol.Telemetry) -> list[str]:
            if t.failsafe_braking else ""),
     ]
     if t.bench_mode:
-        lines.insert(0, "BENCH FIRMWARE: throttle interlocks off, steering and brake open "
+        lines.insert(0, "BENCH MODE: throttle interlocks off, steering and brake open "
                         "loop (stick = motor speed). Wheels off the ground, not for driving.")
+    elif t.calibration_mode:
+        lines.insert(0, "CALIBRATE MODE: no throttle, steering jog only "
+                        "(python3 mode.py vehicle to drive)")
     if t.faults:
         lines.append("AXIS FAULT (reset the RP2040 to clear): " + ", ".join(t.faults)
                      + "   THROTTLE CUT")
@@ -120,7 +123,7 @@ def throttle_hold_reasons(command: Command, telemetry, bench: bool,
     if not telemetry.command_active:
         reasons.append("firmware not accepting commands (timeout or failsafe)")
     if bench:
-        return reasons  # the bench firmware skips the checks below
+        return reasons  # bench mode skips the checks below
     if not telemetry.brake_sensor_ok:
         reasons.append("brake sensor fault")
     if not telemetry.steer_sensor_ok:
@@ -152,7 +155,7 @@ class KeyboardInput:
         self.speed = 0.0
         self.brake = 0.0
         self.steer_sign = -1.0 if args.invert_steering else 1.0
-        self.clutches_engaged = True  # bench firmware only, toggled with K
+        self.clutches_engaged = True  # bench mode only, toggled with K
 
     def update(self, key: int, curses) -> Command:
         args = self.args
@@ -252,7 +255,7 @@ def run_teleop(link: VehicleLink, args: argparse.Namespace, source) -> int:
 
         # Total trim sent since the steering was last zeroed (the firmware
         # clears its trim then, and caps it the same way): each clutch engage,
-        # which in the vehicle firmware is once per RP2040 reset.
+        # which in vehicle mode is once per RP2040 reset.
         trim_total = 0.0
         last_logged = None
 
@@ -266,8 +269,8 @@ def run_teleop(link: VehicleLink, args: argparse.Namespace, source) -> int:
             if link_lost:
                 source.stop()
             command = source.update(key, curses)
-            # Only the bench firmware takes clutch requests and a signed brake
-            # rate; never send them otherwise.
+            # Only bench mode (from telemetry) takes clutch requests and a
+            # signed brake rate; never send them otherwise.
             bench = telemetry is not None and telemetry.bench_mode
             steering, brake = command.steering_deg, command.brake_percent
             speed = 0.0 if link_lost else command.speed_mph
@@ -371,9 +374,10 @@ def wait_for_straight_wheels(port: str) -> bool:
             if latest is not None and age < TELEMETRY_LOST_S:
                 telemetry = latest
             time.sleep(0.05)
-    if telemetry is not None and telemetry.calibration_firmware:
-        print("The RP2040 is running the calibration firmware (no throttle, steering jog "
-              "only).\nFlash the vehicle firmware to drive: sh flash.sh")
+    if telemetry is not None and telemetry.calibration_mode:
+        print("The RP2040 is in calibrate mode (no throttle, steering jog only).\n"
+              "Switch to vehicle mode to drive: python3 mode.py vehicle "
+              "(or power-cycle it)")
         return False
     # Engaged: still zeroed from when they engaged. No telemetry: teleop shows it.
     if telemetry is None or telemetry.clutches_engaged:

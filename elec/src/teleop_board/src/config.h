@@ -5,11 +5,11 @@
 // CALIBRATION - measure these on the vehicle
 // =========================================================================
 // Procedure (see README "Calibration"), with the Pi's calibrate.py:
-//   Steering: `calibrate.py steering` on the calibration firmware. Point the
+//   Steering: `calibrate.py steering` in calibration mode. Point the
 //      wheels straight, let it engage the clutch, then jog to the furthest
 //      point to allow on each side; it prints the straight-ahead voltage and
 //      the limits relative to it. Then set STEER_CALIBRATED to 1.
-//   Brake: nothing to measure. The vehicle firmware calibrates it itself on
+//   Brake: nothing to measure. Vehicle mode calibrates it itself on
 //      every power-up (BRAKE_AUTOCAL_* below).
 //   With STEPPER_MAX_HZ lowered (e.g. 300), command small moves and check each
 //   axis heads toward its target; if not, flip its *_STEP_SIGN.
@@ -20,7 +20,7 @@
 // is held at zero until it is 1 and the brake has calibrated itself.
 #define STEER_CALIBRATED 1u  // calibrated 2026-10-03
 
-// Steering: every build takes the wheels as straight ahead when the clutches
+// Steering: every mode takes the wheels as straight ahead when the clutches
 // engage (STEER_AUTO_ZERO, below), so point them straight before the first
 // command. The sensor is on the motor side of the clutch and its voltage
 // shifts when the clutch re-engages, so a fixed straight-ahead voltage didn't
@@ -45,7 +45,7 @@
 // extra margin, at the user's request 2026-11-09): straight ahead must read
 // between STEER_ZERO_V_MIN and STEER_ZERO_V_MAX (0.8..2.5 V).
 // Otherwise it stays unzeroed (held, throttle blocked) until the motor-side
-// reading is moved into range with the clutch released (bench firmware).
+// reading is moved into range with the clutch released (bench mode).
 #define STEER_WRAP_MARGIN_V 0.0f
 #define STEER_ZERO_V_MIN    (STEER_SENSOR_FAULT_V_MIN + STEER_LIMIT_V + STEER_WRAP_MARGIN_V)
 #define STEER_ZERO_V_MAX    (STEER_SENSOR_FAULT_V_MAX - STEER_LIMIT_V - STEER_WRAP_MARGIN_V)
@@ -55,20 +55,20 @@
 #define STEER_SENSOR_V_PER_DEG (-0.006715f)
 // 0 deg is the first reading after each clutch engage that stays within
 // STEER_ZERO_STEADY_V (about 3 deg) for STEER_ZERO_SETTLE_US. Until then the
-// steering counts as uncalibrated: held, throttle blocked. In the vehicle
-// firmware the clutches engage once (first command), so it zeroes once per
-// power-up; the bench and calibration builds re-zero on every engage.
+// steering counts as uncalibrated: held, throttle blocked. In vehicle mode
+// the clutches engage once (first command), so it zeroes once per
+// power-up; the bench and calibration modes re-zero on every engage.
 #define STEER_ZERO_SETTLE_US 500000u
 #define STEER_ZERO_STEADY_V  0.02f
 // Steering trim messages (the Pi's D-pad) shift that zero to correct an
 // eyeballed straight ahead; the limits move with it. Their total is capped
-// here and cleared on each re-zero (vehicle firmware: on reset).
+// here and cleared on each re-zero (vehicle mode: on reset).
 #define STEER_TRIM_MAX_DEG 10.0f
 
 // Brake (hydraulic pressure sensor on GPIO27). No fixed voltages: 0% is the
 // rest reading, the brake sensor averaged (BRAKE_HWM_AVERAGE_SAMPLES) while
 // the clutches are still released at power-up, latched when they engage.
-// 100% is set by the vehicle firmware's auto-calibration, which runs once
+// 100% is set by vehicle mode's auto-calibration, which runs once
 // the clutches engage on the first command, with throttle blocked until it
 // is done: the brake pushes at BRAKE_AUTOCAL_STEPS_PER_S until the
 // high-watermark filter below trips, and the averaged reading there becomes
@@ -81,10 +81,10 @@
 // if 100% comes out less than BRAKE_AUTOCAL_MIN_SPAN_V above rest (status
 // bit 9, no progress), or if the push reaches BRAKE_PUSH_MAX_STEPS first
 // (status bit 8, overtravel). The pedal must be at rest and nobody pressing
-// it at power-up. The bench and calibration builds don't run it: they
-// report the brake as 0% and uncalibrated, and the bench build's filter uses
+// it at power-up. The bench and calibration modes don't run it: they
+// report the brake as 0% and uncalibrated, and bench mode's filter uses
 // the rest reading from the last time its clutches were released.
-// TEMPORARY hard pressure limit: in every build that drives the brake
+// TEMPORARY hard pressure limit: in every mode that drives the brake
 // (vehicle, bench, failsafe, auto-calibration), the brake never pushes while
 // the sensor reads at or above this; releasing still works, and nothing
 // latches. The auto-calibration takes reaching it as the end of its push,
@@ -139,15 +139,15 @@
 #define BRAKE_AUTOCAL_MIN_SPAN_V 0.3f  // [TUNE] released to full read about 1 V on 2026-10-03
 // Stepper output-shaft rotation from released to the furthest the pedal may
 // ever be pushed (after the gearbox). It sizes the no-progress check below and
-// the push cap: in the vehicle and bench builds the brake never pushes more
+// the push cap: in the vehicle and bench modes the brake never pushes more
 // than BRAKE_PUSH_MAX_STEPS beyond where it was when the clutches engaged.
 // That is the only thing stopping it if the sensor sticks below the filter's
 // active level, so keep it short of the pedal's mechanical stop. The vehicle
-// firmware latches an overtravel fault there; the bench build just stops
+// firmware latches an overtravel fault there; bench mode just stops
 // pushing.
 #define BRAKE_TRAVEL_DEG 60.0f  // [CALIBRATE]
 
-// Brake high-watermark filter, in every build that drives the brake (vehicle
+// Brake high-watermark filter, in every mode that drives the brake (vehicle
 // and bench, open or closed loop, failsafe ramp and auto-calibration
 // included). Once the average of the last BRAKE_HWM_AVERAGE_SAMPLES brake
 // readings (one per brake loop, 100 Hz) is BRAKE_HWM_ACTIVE_RISE_V or more
@@ -184,41 +184,22 @@
     4.0f  // measured 2026-11-07 on the bench: 17.8 steps per sensor degree (4.44 at 1.0); motor turns per steering-wheel turn
 #define BRAKE_GEAR_RATIO 9.0f  // [VERIFY] motor turns per pedal-shaft turn
 
-// Bench build only (andre_rp2040_controller_bench.uf2 sets BENCH_MODE=1): throttle
-// follows the command with only the brake interlock and the comms timeout
-// left, and steering and brake run open loop (stick deflection -> step rate, up
-// to BENCH_*_MAX_STEPS_PER_S, no sensor or travel limits). For multimeter and
-// motor checks with the wheels off the ground and the steering and brake
-// motors uncoupled. Never flash it for driving.
-#ifndef BENCH_MODE
-#define BENCH_MODE 0
-#endif
-// Calibration build only (andre_rp2040_controller_calibrate.uf2 sets
-// CALIBRATE_MODE=1), for the Pi's calibrate.py: throttle is always off, the
-// brake is never driven, the clutches engage only when a clutch message asks,
-// and steering runs open loop (commanded angle -> step rate, up to
-// CALIBRATE_STEER_MAX_STEPS_PER_S, no sensor or travel limits) so its limits
-// can be measured. Never flash it for driving.
-#ifndef CALIBRATE_MODE
-#define CALIBRATE_MODE 0
-#endif
-#if BENCH_MODE && CALIBRATE_MODE
-#error "BENCH_MODE and CALIBRATE_MODE are separate builds"
-#endif
-// Gamepad build only (andre_rp2040_controller_gamepad.uf2 sets GAMEPAD_MODE=1
-// and BENCH_MODE=1): the bench firmware, driven by whatever is plugged into
-// J11 (src/usb_port.c). The Pi gets the usual CDC link, telemetry and
-// 1200-baud reset; a wired DualShock 4 or DualSense (src/gamepad.c) drives it
-// with no Pi, the mapping in src/gamepad_control.c standing in for teleop.py.
-// Same bench rules: never flash it for driving.
-#ifndef GAMEPAD_MODE
-#define GAMEPAD_MODE 0
-#endif
-#if GAMEPAD_MODE && !BENCH_MODE
-#error "GAMEPAD_MODE always runs the bench firmware (set BENCH_MODE=1 too)"
-#endif
-// Reported in telemetry so the Pi can tell the builds apart.
-#define FIRMWARE_BUILD (GAMEPAD_MODE ? 3u : BENCH_MODE ? 1u : CALIBRATE_MODE ? 2u : 0u)
+// Modes (src/mode.h). One firmware; the mode is fixed from boot to the next reset.
+// Bench mode: throttle follows the command with only the brake interlock and the
+// comms timeout left, and steering and brake run open loop (stick deflection ->
+// step rate, up to BENCH_*_MAX_STEPS_PER_S, no sensor or travel limits). For
+// multimeter and motor checks with the wheels off the ground and the steering and
+// brake motors uncoupled. Never drive in it.
+// Calibration mode, for the Pi's calibrate.py: throttle is always off, the brake is
+// never driven, the clutches engage only when a clutch message asks, and steering
+// runs open loop (commanded angle -> step rate, up to CALIBRATE_STEER_MAX_STEPS_PER_S,
+// no sensor or travel limits) so its limits can be measured. Never drive in it.
+#include "mode.h"
+#define BENCH_MODE     (teleop_mode == MODE_BENCH)
+#define CALIBRATE_MODE (teleop_mode == MODE_CALIBRATE)
+// A mode request (PROTO_TYPE_MODE) is refused unless the vehicle is stopped:
+// every wheel at or below FAILSAFE_MOVING_RPM and no throttle within
+// FAILSAFE_THROTTLE_RECENT_US.
 // Bench steering: the step rate scales with the commanded angle (stick
 // deflection), from 0 at center to this at full travel, in that direction.
 // 1600 steps/rev at 8x microstepping, so 500 steps/s = 0.31 rev/s.
@@ -231,7 +212,7 @@
 #define CALIBRATE_STEER_MAX_STEPS_PER_S 500.0f
 #define OPEN_LOOP_STEER_MAX_STEPS_PER_S \
     (BENCH_MODE ? BENCH_STEER_MAX_STEPS_PER_S : CALIBRATE_STEER_MAX_STEPS_PER_S)
-// Steering auto-zero on each clutch engage (STEER_ZERO_*), in every build.
+// Steering auto-zero on each clutch engage (STEER_ZERO_*), in every mode.
 #define STEER_AUTO_ZERO 1
 
 // =========================================================================
@@ -297,7 +278,7 @@
 // STEPPER_MAX_HZ (about 112 deg/s). The brake keeps STEPPER_MAX_HZ.
 #define STEER_MAX_HZ 4000u  // [TUNE]
 // The pulse-rate clamp in hal.c: the fastest either axis may be driven
-// (steering at STEER_MAX_HZ; the bench build's open-loop tests may go faster).
+// (steering at STEER_MAX_HZ; bench mode's open-loop tests may go faster).
 #define BENCH_MAX_STEPS_PER_S                                                                \
     (BENCH_STEER_MAX_STEPS_PER_S > BENCH_BRAKE_MAX_STEPS_PER_S ? BENCH_STEER_MAX_STEPS_PER_S \
                                                                : BENCH_BRAKE_MAX_STEPS_PER_S)
@@ -521,9 +502,9 @@ static inline float speed_mph_to_pwm_percent(float speed_mph) {
 #define DIAG_PERIOD_US (1000000u / DIAG_HZ)
 
 // =========================================================================
-// GAMEPAD (GAMEPAD_MODE build only)
+// GAMEPAD (a wired pad on J11, src/gamepad_control.c)
 // =========================================================================
-// The same mapping as teleop.py on the bench firmware (controls.py), with
+// The same mapping as teleop.py (controls.py) for the current mode, with
 // bench_drive.sh's limits: speed limit starts at 1 mph and D-pad up/down
 // moves it in 1 mph steps up to SPEED_COMMAND_MAX_MPH.
 
@@ -539,8 +520,13 @@ static inline float speed_mph_to_pwm_percent(float speed_mph) {
 #define GAMEPAD_SPEED_STEP_MPH        1.0f
 // 1 if pushing the stick left steers right on this vehicle.
 #define GAMEPAD_INVERT_STEERING 0
-// J11 takes turns looking for the Pi (as a USB device) and a gamepad (as a
-// host) until one answers (src/usb_port.c). The Pi takes a few hundred ms
+// D-pad left/right: each press trims straight ahead this far (vehicle mode).
+#define GAMEPAD_STEER_TRIM_STEP_DEG 0.5f
+// Holding Circle + Triangle this long while disarmed and stopped switches between
+// vehicle and bench mode (the board reboots; the pad reconnects).
+#define GAMEPAD_MODE_HOLD_US 3000000u
+// J11 takes turns looking for a host (Pi or Jetson, as a USB device) and a gamepad (as a
+// host) until one answers (src/usb_port.c). A host takes a few hundred ms
 // to enumerate; a gamepad pulls D+ up as soon as it has power.
 #define USB_PORT_DEVICE_WINDOW_US 1500000u
 #define USB_PORT_HOST_WINDOW_US   500000u

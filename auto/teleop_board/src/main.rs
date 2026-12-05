@@ -10,8 +10,20 @@
 //! ramps the throttle down and brakes if the car may be moving. If this node stops, the board's
 //! own 500 ms link timeout does the same.
 //!
+//! The node only drives the board in vehicle mode, the one with every safety check on. If the
+//! board reports bench or calibration mode (left there by the Pi's bench tools), it sends failsafe
+//! requests instead of drive commands and asks the board to reboot into vehicle mode, which the
+//! board does once the car is stopped. If the port is open but no telemetry of this protocol
+//! arrives, it says the board probably needs flashing (`just flash teleop_board`).
+//!
+//! Runs on any Linux (Jetson, Pi) or other host that has the board's USB serial port. On Linux,
+//! building needs pkg-config and libudev (`apt install pkg-config libudev-dev`, as for
+//! auto/teleop), and the user needs the port: `sudo usermod -aG dialout $USER`, then log in again.
+//!
 //! usage: teleop_board [--dry-run] [serial port]
-//! Without a port it uses the only Raspberry Pi USB device; with more than one, name it.
+//! Without a port it looks for the board by its USB name ("CEV Teleop Board"), then for the only
+//! Raspberry Pi USB device (older firmware); if that is ambiguous, name the port, e.g. on Linux
+//! /dev/serial/by-id/usb-Raspberry_Pi_CEV_Teleop_Board_<serial>-if00.
 //! --dry-run prints the commands instead of sending them.
 
 mod brake;
@@ -21,7 +33,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serialport::{SerialPort, SerialPortType};
+use serialport::{SerialPort, SerialPortInfo, SerialPortType};
 
 const ACKERMANN_KEY: &str = "cev/commands/control";
 // The merceves node's keys: rot/s despite the rpm suffix, as JSON numbers.
@@ -37,6 +49,13 @@ const TELEMETRY_MAX_AGE: Duration = Duration::from_millis(250);
 const REOPEN_PERIOD: Duration = Duration::from_secs(1);
 const MAX_FRAME_LEN: usize = 64; // longer runs without a 0x00 are garbage
 const RASPBERRY_PI_USB_VID: u16 = 0x2E8A;
+// The board's USB product string (USBD_PRODUCT in its CMakeLists.txt). Linux's udev may report
+// it with underscores for spaces.
+const BOARD_USB_PRODUCT: &str = "cev teleop board";
+// Open this long with no valid telemetry: the board probably runs other firmware.
+const NO_TELEMETRY_WARNING: Duration = Duration::from_secs(2);
+// How often to ask a board in bench or calibration mode to go back to vehicle mode.
+const MODE_REQUEST_PERIOD: Duration = Duration::from_secs(1);
 const WHEEL_BR: usize = 2;
 const WHEEL_BL: usize = 3;
 
@@ -87,23 +106,57 @@ fn output(
     }
 }
 
-fn find_port() -> Option<String> {
-    let ports: Vec<_> = serialport::available_ports()
-        .ok()?
-        .into_iter()
-        .filter(|p| matches!(&p.port_type, SerialPortType::UsbPort(usb) if usb.vid == RASPBERRY_PI_USB_VID))
+fn is_board_product(product: Option<&str>) -> bool {
+    product.is_some_and(|name| name.replace('_', " ").to_lowercase() == BOARD_USB_PRODUCT)
+}
+
+/// The board's port: the one device named like the board, else the only Raspberry Pi USB device
+/// (firmware from before the name; the merceves board is one too). Err says why there's none.
+fn pick_port(ports: &[SerialPortInfo]) -> Result<String, String> {
+    let usb = |p: &&SerialPortInfo| match &p.port_type {
+        SerialPortType::UsbPort(usb) if usb.vid == RASPBERRY_PI_USB_VID => Some(usb.clone()),
+        _ => None,
+    };
+    let named: Vec<_> = ports
+        .iter()
+        .filter(|p| usb(p).is_some_and(|u| is_board_product(u.product.as_deref())))
         .collect();
-    match ports.as_slice() {
-        [port] => Some(port.port_name.clone()),
-        [] => None,
-        _ => {
-            let names: Vec<_> = ports.iter().map(|p| p.port_name.as_str()).collect();
-            eprintln!(
-                "several Raspberry Pi USB devices ({}); pass the board's port",
-                names.join(", ")
-            );
-            None
-        }
+    let pis: Vec<_> = ports.iter().filter(|p| usb(p).is_some()).collect();
+    let list = |found: &[&SerialPortInfo]| {
+        found
+            .iter()
+            .map(|p| p.port_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (named.as_slice(), pis.as_slice()) {
+        ([port], _) => Ok(port.port_name.clone()),
+        ([], [port]) => Ok(port.port_name.clone()),
+        ([], []) => Err("no teleop board found".into()),
+        ([], _) => Err(format!(
+            "several Raspberry Pi USB devices ({}) and none named like the teleop board; \
+             flash it with this repo's firmware, or pass its port",
+            list(&pis)
+        )),
+        _ => Err(format!(
+            "several teleop boards ({}); pass the port",
+            list(&named)
+        )),
+    }
+}
+
+fn find_port() -> Option<String> {
+    let ports = serialport::available_ports().ok()?;
+    pick_port(&ports).map_err(|why| eprintln!("{why}")).ok()
+}
+
+/// What may actually go to the board: drive commands only in vehicle mode. In any other mode
+/// (an unknown one included) a drive becomes a failsafe request, which brakes if the car is
+/// moving, so the board can stop and accept the switch back to vehicle mode.
+fn guard_mode(out: Output, board_mode: Option<u8>) -> Output {
+    match (out, board_mode) {
+        (Output::Drive { .. }, Some(mode)) if mode != protocol::MODE_VEHICLE => Output::Failsafe,
+        (out, _) => out,
     }
 }
 
@@ -178,7 +231,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut command: Option<(AckermannCommand, Instant)> = None;
     let mut brake = brake::BrakeDecision::default();
     let mut latest: Option<(protocol::Telemetry, Instant)> = None;
-    let mut warned_build = false;
+    // per open port: when it opened, whether valid telemetry has come, whether we've warned
+    let mut opened_at = Instant::now();
+    let mut telemetry_seen = false;
+    let mut warned_no_telemetry = false;
+    let mut warned_mode: Option<u8> = None;
+    let mut last_mode_request: Option<Instant> = None;
 
     let session = zenoh::open(zenoh::Config::default()).await?;
     let ack_sub = session.declare_subscriber(ACKERMANN_KEY).await?;
@@ -224,12 +282,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     last_open_attempt = Some(now);
                     rx.clear();
                     match port_arg.clone().or_else(find_port) {
-                        Some(path) => port = open_port(&path),
+                        Some(path) => {
+                            port = open_port(&path);
+                            opened_at = now;
+                            telemetry_seen = false;
+                            warned_no_telemetry = false;
+                            // the mode is the board's; a reopened board (maybe rebooted) says it anew
+                            latest = None;
+                        }
                         None if port_arg.is_none() => eprintln!("no teleop board found"),
                         None => {}
                     }
                 }
                 let Some(p) = port.as_mut() else { continue };
+
+                let board_mode = latest.as_ref().map(|(telemetry, _)| telemetry.mode);
+                if board_mode.is_some_and(|mode| mode != protocol::MODE_VEHICLE)
+                    && last_mode_request.is_none_or(|t| now.duration_since(t) >= MODE_REQUEST_PERIOD)
+                {
+                    last_mode_request = Some(now);
+                    if let Err(e) = p.write_all(&protocol::encode_mode(protocol::MODE_VEHICLE)) {
+                        eprintln!("\nwrite failed, reopening: {e}");
+                        port = None;
+                        continue;
+                    }
+                }
+                let out = guard_mode(out, board_mode);
 
                 let frame = match out {
                     Output::Nothing => None,
@@ -248,10 +326,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
                 match read_telemetry(p.as_mut(), &mut rx) {
                     Ok(Some(telemetry)) => {
-                        if telemetry.firmware_build != 0 && !warned_build {
-                            eprintln!("\nwarning: the board runs test firmware (build {}), not the vehicle firmware", telemetry.firmware_build);
-                            warned_build = true;
+                        telemetry_seen = true;
+                        if telemetry.mode != protocol::MODE_VEHICLE && warned_mode != Some(telemetry.mode) {
+                            eprintln!(
+                                "\nthe board is in {} mode: not driving; asking it to reboot into vehicle mode once stopped",
+                                protocol::mode_name(telemetry.mode)
+                            );
+                        } else if telemetry.mode == protocol::MODE_VEHICLE && warned_mode.is_some_and(|m| m != protocol::MODE_VEHICLE) {
+                            eprintln!("\nthe board is back in vehicle mode");
                         }
+                        warned_mode = Some(telemetry.mode);
                         put_json(&right_wheel_pub, telemetry.wheel_rps[WHEEL_BR].to_string()).await;
                         put_json(&left_wheel_pub, telemetry.wheel_rps[WHEEL_BL].to_string()).await;
                         if telemetry.status & protocol::status::STEER_SENSOR_OK != 0 {
@@ -275,7 +359,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         );
                         latest = Some((telemetry, now));
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if !telemetry_seen && !warned_no_telemetry && now.duration_since(opened_at) >= NO_TELEMETRY_WARNING {
+                            warned_no_telemetry = true;
+                            eprintln!(
+                                "\nno telemetry from the board for {} s: if this keeps up, it probably isn't running \
+                                 this protocol's firmware; flash it from elec/ with `just flash teleop_board`",
+                                NO_TELEMETRY_WARNING.as_secs()
+                            );
+                        }
+                    }
                     Err(e) => {
                         eprintln!("\nread failed, reopening: {e}");
                         port = None;
@@ -361,5 +454,64 @@ mod tests {
             ),
             Output::Failsafe
         );
+    }
+
+    fn usb_port(name: &str, vid: u16, product: Option<&str>) -> SerialPortInfo {
+        SerialPortInfo {
+            port_name: name.into(),
+            port_type: SerialPortType::UsbPort(serialport::UsbPortInfo {
+                vid,
+                pid: 0x000a,
+                serial_number: None,
+                manufacturer: Some("Raspberry Pi".into()),
+                product: product.map(Into::into),
+            }),
+        }
+    }
+
+    #[test]
+    fn picks_the_board_by_name_next_to_merceves() {
+        let ports = [
+            usb_port("/dev/ttyACM0", RASPBERRY_PI_USB_VID, Some("Pico")),
+            usb_port(
+                "/dev/ttyACM1",
+                RASPBERRY_PI_USB_VID,
+                Some("CEV_Teleop_Board"),
+            ),
+            usb_port("/dev/ttyUSB0", 0x0403, Some("FT232R")),
+        ];
+        assert_eq!(pick_port(&ports), Ok("/dev/ttyACM1".into()));
+    }
+
+    #[test]
+    fn falls_back_to_the_only_pico() {
+        let ports = [usb_port("/dev/ttyACM0", RASPBERRY_PI_USB_VID, Some("Pico"))];
+        assert_eq!(pick_port(&ports), Ok("/dev/ttyACM0".into()));
+        assert!(pick_port(&[]).is_err());
+    }
+
+    #[test]
+    fn several_unnamed_picos_are_ambiguous() {
+        let ports = [
+            usb_port("/dev/ttyACM0", RASPBERRY_PI_USB_VID, Some("Pico")),
+            usb_port("/dev/ttyACM1", RASPBERRY_PI_USB_VID, None),
+        ];
+        assert!(pick_port(&ports).is_err());
+    }
+
+    #[test]
+    fn drives_only_in_vehicle_mode() {
+        let drive = || Output::Drive {
+            steering_deg: 1.0,
+            speed_mps: 1.0,
+            brake: 0.0,
+        };
+        assert_eq!(guard_mode(drive(), None), drive());
+        assert_eq!(guard_mode(drive(), Some(protocol::MODE_VEHICLE)), drive());
+        assert_eq!(guard_mode(drive(), Some(1)), Output::Failsafe);
+        assert_eq!(guard_mode(drive(), Some(7)), Output::Failsafe);
+        // nothing before the first command stays nothing, so the clutches stay released
+        assert_eq!(guard_mode(Output::Nothing, Some(1)), Output::Nothing);
+        assert_eq!(guard_mode(Output::Failsafe, Some(2)), Output::Failsafe);
     }
 }

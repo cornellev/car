@@ -16,7 +16,7 @@ LIMIT_DOWN = "dpad_down"
 TRIM_LEFT = "dpad_left"
 TRIM_RIGHT = "dpad_right"
 STEER_TRIM_STEP_DEG = 0.5
-# Bench firmware only: toggles the clutches. Back / Share / - (select button).
+# Bench mode only: toggles the clutches. Back / Share / - (select button).
 CLUTCH = "select"
 
 STICK_DEADZONE = 0.08
@@ -47,7 +47,7 @@ class GamepadState:
     brake: float = 0.0      # left trigger: 0 released .. 1 fully pressed
     buttons: frozenset = field(default_factory=frozenset)
     name: str = ""
-    # Bench firmware only: right stick Y, -1 pulled down .. +1 pushed up.
+    # Bench mode only: right stick Y, -1 pulled down .. +1 pushed up.
     brake_stick: float = 0.0
 
 
@@ -59,9 +59,9 @@ class Command:
     # True: send the firmware a failsafe message instead of this command, so
     # it ramps the brake exactly as it does when comms drop.
     failsafe: bool = False
-    # Bench firmware only: signed brake motor rate, -100 (toward released) ..
+    # Bench mode only: signed brake motor rate, -100 (toward released) ..
     # +100 % (toward applied), from the right stick. Sent instead of
-    # brake_percent when the bench firmware is running.
+    # brake_percent when telemetry reports bench mode.
     bench_brake_percent: float = 0.0
     # Steering trim step to send once with this command (+ = left), 0 for none.
     trim_deg: float = 0.0
@@ -109,7 +109,7 @@ class ControlMapper:
         self.steer_sign = -1.0 if invert_steering else 1.0
         self.speed_limit = min(1.0, max_speed)
         self.armed = False
-        # Clutch request for the bench firmware, toggled by CLUTCH. Starts
+        # Clutch request for bench mode, toggled by CLUTCH. Starts
         # engaged, which is what the firmware does on the first command.
         self.clutches_engaged = True
         self._previous_buttons: frozenset = frozenset()

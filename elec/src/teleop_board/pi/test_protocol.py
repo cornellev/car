@@ -28,7 +28,7 @@ def firmware_cobs_encode(data: bytes) -> bytes:
 
 def telemetry_payload(steering_deg=0.0, brake=0.0, wheels=(0.0, 0.0, 0.0, 0.0), speed=0.0,
                       throttle=0.0, status=0, steer_v=0.0, brake_v=0.0, brake_steps=0,
-                      firmware=protocol.FIRMWARE_VEHICLE, version=protocol.VERSION) -> bytes:
+                      mode=protocol.MODE_VEHICLE, version=protocol.VERSION) -> bytes:
     # Built field by field at the offsets in make_telemetry() (../main.c).
     payload = bytearray(48)
     struct.pack_into("<f", payload, 0, steering_deg)
@@ -41,7 +41,7 @@ def telemetry_payload(steering_deg=0.0, brake=0.0, wheels=(0.0, 0.0, 0.0, 0.0), 
     struct.pack_into("<f", payload, 34, steer_v)
     struct.pack_into("<f", payload, 38, brake_v)
     struct.pack_into("<i", payload, 42, brake_steps)
-    payload[46] = firmware
+    payload[46] = mode
     payload[47] = version
     return bytes(payload)
 
@@ -143,6 +143,23 @@ class EncodeTest(unittest.TestCase):
         self.assertEqual(decode_one(protocol.encode_clutch(False)),
                          protocol.Frame(protocol.TYPE_CLUTCH, b"\x00"))
 
+    def test_mode_layout(self):
+        self.assertEqual(protocol.TYPE_MODE, 0x06)
+        self.assertEqual(protocol.encode_mode(protocol.MODE_BENCH),
+                         bytes([0x03, 0x06, 0x01, 0x00]))
+        # MODE_VEHICLE is 0: the payload byte is a COBS zero.
+        self.assertEqual(protocol.encode_mode(protocol.MODE_VEHICLE),
+                         bytes([0x02, 0x06, 0x01, 0x00]))
+        for mode in protocol.MODE_NAMES:
+            parsed = decode_one(protocol.encode_mode(mode))
+            self.assertEqual(parsed, protocol.Frame(protocol.TYPE_MODE, bytes([mode])))
+            self.assertEqual(len(parsed.payload), protocol.MODE_PAYLOAD)
+
+    def test_mode_rejects_unknown_modes(self):
+        for mode in (-1, 3, 255, 256):
+            with self.assertRaises(ValueError):
+                protocol.encode_mode(mode)
+
     def test_steer_trim_layout(self):
         parsed = decode_one(protocol.encode_steer_trim(-0.5))
         self.assertEqual(parsed.type, protocol.TYPE_STEER_TRIM)
@@ -163,7 +180,7 @@ class TelemetryTest(unittest.TestCase):
         status = 0b1001_1011_1101 | protocol.STATUS_CLUTCHES_ENGAGED
         frame = telemetry_frame(steering_deg=-15.5, brake=0.425, wheels=(1.0, 2.0, 3.0, 4.0),
                                 speed=2.5, throttle=0.1234, status=status, steer_v=1.65,
-                                brake_v=0.512, brake_steps=-35, firmware=protocol.FIRMWARE_BENCH)
+                                brake_v=0.512, brake_steps=-35, mode=protocol.MODE_BENCH)
         parsed = decode_one(frame)
         self.assertEqual(parsed.type, protocol.TYPE_TELEMETRY)
         t = protocol.Telemetry.from_payload(parsed.payload)
@@ -191,26 +208,40 @@ class TelemetryTest(unittest.TestCase):
         self.assertAlmostEqual(t.steering_volts, 1.65, places=6)
         self.assertAlmostEqual(t.brake_volts, 0.512, places=6)
         self.assertEqual(t.brake_steps, -35)
-        self.assertEqual(t.firmware, protocol.FIRMWARE_BENCH)
-        self.assertEqual(t.protocol_version, 4)
+        self.assertEqual(t.mode, protocol.MODE_BENCH)
+        self.assertEqual(t.protocol_version, 5)
 
     def test_brake_can_read_below_zero(self):
         t = protocol.Telemetry.from_payload(telemetry_payload(brake=-0.02))
         self.assertAlmostEqual(t.brake_percent, -2.0, places=4)
 
-    def test_firmware_build_field(self):
-        for build in (protocol.FIRMWARE_VEHICLE, protocol.FIRMWARE_BENCH,
-                      protocol.FIRMWARE_CALIBRATE, protocol.FIRMWARE_GAMEPAD):
-            t = protocol.Telemetry.from_payload(telemetry_payload(firmware=build))
-            self.assertEqual(t.firmware, build)
-            self.assertEqual(t.calibration_firmware, build == protocol.FIRMWARE_CALIBRATE)
+    def test_mode_field(self):
+        for mode, name in ((protocol.MODE_VEHICLE, "vehicle"), (protocol.MODE_BENCH, "bench"),
+                           (protocol.MODE_CALIBRATE, "calibrate")):
+            t = protocol.Telemetry.from_payload(telemetry_payload(mode=mode))
+            self.assertEqual(t.mode, mode)
+            self.assertEqual(t.mode_name, name)
+            self.assertEqual(t.vehicle_mode, mode == protocol.MODE_VEHICLE)
+            self.assertEqual(t.bench_mode, mode == protocol.MODE_BENCH)
+            self.assertEqual(t.calibration_mode, mode == protocol.MODE_CALIBRATE)
+
+    def test_unknown_mode_is_kept_and_named(self):
+        # e.g. 3, the old gamepad build's byte 46.
+        t = protocol.Telemetry.from_payload(telemetry_payload(mode=3))
+        self.assertEqual(t.mode, 3)
+        self.assertEqual(t.mode_name, "unknown (3)")
+        self.assertFalse(t.vehicle_mode or t.bench_mode or t.calibration_mode)
+
+    def test_bench_status_bit_alone_means_bench(self):
+        t = protocol.Telemetry.from_payload(telemetry_payload(status=protocol.STATUS_BENCH_MODE))
+        self.assertTrue(t.bench_mode)
 
     def test_wrong_length_or_version_rejected(self):
         for length in (20, 22, 26, 47, 49):  # including every v3 telemetry length
             with self.assertRaises(ValueError):
                 protocol.Telemetry.from_payload(bytes(length))
         with self.assertRaises(ValueError):
-            protocol.Telemetry.from_payload(telemetry_payload(version=3))
+            protocol.Telemetry.from_payload(telemetry_payload(version=4))
 
 
 class ParserTest(unittest.TestCase):

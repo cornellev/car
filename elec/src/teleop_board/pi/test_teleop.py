@@ -4,9 +4,9 @@ import protocol
 from controls import Command
 
 try:
-    from teleop import throttle_hold_reasons
+    from teleop import format_telemetry, throttle_hold_reasons
 except ImportError:  # pyserial missing; link.py imports it
-    throttle_hold_reasons = None
+    format_telemetry = throttle_hold_reasons = None
 
 OK_STATUS = (protocol.STATUS_COMMAND_ACTIVE | protocol.STATUS_STEER_SENSOR_OK
              | protocol.STATUS_BRAKE_SENSOR_OK)
@@ -30,7 +30,7 @@ class ThrottleHoldReasonsTest(unittest.TestCase):
         reasons = throttle_hold_reasons(command, telemetry(OK_STATUS), False, False)
         self.assertEqual(reasons, ["DISARMED: press Start/Options to arm"])
 
-    def test_vehicle_firmware_interlocks(self):
+    def test_vehicle_mode_interlocks(self):
         status = (protocol.STATUS_COMMAND_ACTIVE | protocol.STATUS_BRAKE_UNCALIBRATED
                   | protocol.STATUS_STEER_SENSOR_OK)
         reasons = throttle_hold_reasons(Command(0, 1.0, 0), telemetry(status), False, False)
@@ -51,6 +51,18 @@ class ThrottleHoldReasonsTest(unittest.TestCase):
                                                          False, True)[0])
         self.assertIn("failsafe", throttle_hold_reasons(Command(0, 0, 0, failsafe=True),
                                                         telemetry(OK_STATUS), False, False)[0])
+
+
+@unittest.skipIf(format_telemetry is None, "pyserial not installed")
+class FormatTelemetryTest(unittest.TestCase):
+    def test_mode_banner_follows_telemetry(self):
+        def first_line(mode, status=OK_STATUS):
+            t = protocol.Telemetry(**{**telemetry(status).__dict__, "mode": mode})
+            return format_telemetry(t)[0]
+
+        self.assertTrue(first_line(protocol.MODE_BENCH).startswith("BENCH MODE"))
+        self.assertTrue(first_line(protocol.MODE_CALIBRATE).startswith("CALIBRATE MODE"))
+        self.assertTrue(first_line(protocol.MODE_VEHICLE).startswith("steering"))
 
 
 @unittest.skipIf(throttle_hold_reasons is None, "pyserial not installed")

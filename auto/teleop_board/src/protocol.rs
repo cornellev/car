@@ -6,6 +6,7 @@
 //!
 //! - host -> board `MSG_DRIVE`: f32 steering degrees (positive left), f32 speed m/s, f32 brake 0..1
 //! - host -> board `MSG_FAILSAFE`: u8 reason; brakes if moving, keeps the link alive
+//! - host -> board `MSG_MODE`: u8 mode; the board reboots into it, only while stopped
 //! - board -> host `MSG_TELEMETRY`: see [`Telemetry`]
 
 use serde::Serialize;
@@ -13,9 +14,23 @@ use serde::Serialize;
 pub const MSG_DRIVE: u8 = 0x01;
 pub const MSG_TELEMETRY: u8 = 0x02;
 pub const MSG_FAILSAFE: u8 = 0x03;
+pub const MSG_MODE: u8 = 0x06;
+
+/// Board modes (elec/src/teleop_board/src/mode.h). It always boots in vehicle mode, the only one
+/// with every safety check on; bench and calibration are for the Pi's bench tools.
+pub const MODE_VEHICLE: u8 = 0;
+
+pub fn mode_name(mode: u8) -> &'static str {
+    match mode {
+        0 => "vehicle",
+        1 => "bench",
+        2 => "calibration",
+        _ => "unknown",
+    }
+}
 
 /// Telemetry protocol version this node understands (byte 47 of the payload).
-pub const PROTOCOL_VERSION: u8 = 4;
+pub const PROTOCOL_VERSION: u8 = 5; // 5: modes (byte 47 of the frame, MSG_MODE)
 const TELEMETRY_FRAME_LEN: usize = 1 + 48;
 
 /// Failsafe reason: control commands stopped arriving on Zenoh. The firmware treats
@@ -41,6 +56,11 @@ pub fn encode_failsafe(reason: u8) -> Vec<u8> {
     frame(&[MSG_FAILSAFE, reason])
 }
 
+/// Ignored unless the car is stopped; if accepted the board reboots, so the port drops.
+pub fn encode_mode(mode: u8) -> Vec<u8> {
+    frame(&[MSG_MODE, mode])
+}
+
 /// The status bits this node reads; the full list is in elec/src/teleop_board/README.md.
 pub mod status {
     pub const STEER_SENSOR_OK: u16 = 0x0002;
@@ -63,8 +83,8 @@ pub struct Telemetry {
     pub steering_sensor_v: f32,
     pub brake_sensor_v: f32,
     pub brake_steps: i32,
-    /// 0 vehicle, 1 bench, 2 calibrate, 3 gamepad.
-    pub firmware_build: u8,
+    /// 0 vehicle, 1 bench, 2 calibration (see [`mode_name`]).
+    pub mode: u8,
 }
 
 fn f32_at(frame: &[u8], offset: usize) -> f32 {
@@ -96,7 +116,7 @@ pub fn decode_telemetry(encoded: &[u8]) -> Option<Telemetry> {
         steering_sensor_v: f32_at(&frame, 35),
         brake_sensor_v: f32_at(&frame, 39),
         brake_steps: i32::from_le_bytes(frame[43..47].try_into().unwrap()),
-        firmware_build: frame[47],
+        mode: frame[47],
     })
 }
 
@@ -117,7 +137,7 @@ pub fn encode_telemetry(t: &Telemetry) -> Vec<u8> {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     bytes.extend_from_slice(&t.brake_steps.to_le_bytes());
-    bytes.push(t.firmware_build);
+    bytes.push(t.mode);
     bytes.push(PROTOCOL_VERSION);
     cobs::encode_vec(&bytes)
 }
@@ -137,7 +157,7 @@ mod tests {
             steering_sensor_v: 1.65,
             brake_sensor_v: 0.31,
             brake_steps: -1234,
-            firmware_build: 0,
+            mode: MODE_VEHICLE,
         }
     }
 
@@ -173,6 +193,15 @@ mod tests {
         assert_eq!(
             cobs::decode_vec(&encoded[..encoded.len() - 1]).unwrap(),
             [MSG_FAILSAFE, FAILSAFE_COMMANDS_STALE]
+        );
+    }
+
+    #[test]
+    fn mode_layout() {
+        let encoded = encode_mode(MODE_VEHICLE);
+        assert_eq!(
+            cobs::decode_vec(&encoded[..encoded.len() - 1]).unwrap(),
+            [MSG_MODE, MODE_VEHICLE]
         );
     }
 

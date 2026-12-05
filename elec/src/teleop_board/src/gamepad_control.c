@@ -10,12 +10,17 @@
 #include "protocol.h"
 #include "vehicle.h"
 
-// The Pi's controls.py, bench firmware path. Names are by position:
-#define BTN_ARM        GAMEPAD_BTN_START  // Options
-#define BTN_DISARM     GAMEPAD_BTN_EAST   // Circle, held
-#define BTN_LIMIT_UP   GAMEPAD_BTN_DPAD_UP
-#define BTN_LIMIT_DOWN GAMEPAD_BTN_DPAD_DOWN
-#define BTN_CLUTCH     GAMEPAD_BTN_SELECT  // Share / Create
+// The Pi's controls.py, for whichever mode the board is in: the brake is the left
+// trigger in vehicle mode and the right stick (open-loop motor rate) in bench mode,
+// as teleop.py picks. Names are by position:
+#define BTN_ARM         GAMEPAD_BTN_START  // Options
+#define BTN_DISARM      GAMEPAD_BTN_EAST   // Circle, held
+#define BTN_LIMIT_UP    GAMEPAD_BTN_DPAD_UP
+#define BTN_LIMIT_DOWN  GAMEPAD_BTN_DPAD_DOWN
+#define BTN_TRIM_LEFT   GAMEPAD_BTN_DPAD_LEFT
+#define BTN_TRIM_RIGHT  GAMEPAD_BTN_DPAD_RIGHT
+#define BTN_CLUTCH      GAMEPAD_BTN_SELECT  // Share / Create; bench and calibration modes
+#define BTN_MODE_SWITCH (GAMEPAD_BTN_EAST | GAMEPAD_BTN_NORTH)  // Circle + Triangle, held
 
 #define MAX_BRAKE_PERCENT               100.0f
 #define FAILSAFE_REASON_CONTROLLER_LOST 1u
@@ -29,10 +34,11 @@ typedef struct {
 } pulse_t;
 
 #define RUMBLE_GAP_MS 150u
-static const pulse_t CUE_READY[]  = {{150u, 0.5f}, {150u, 0.5f}};
-static const pulse_t CUE_ARM[]    = {{400u, 1.0f}};
-static const pulse_t CUE_DISARM[] = {{150u, 0.35f}};
-static const pulse_t CUE_LIMIT[]  = {{60u, 0.3f}};
+static const pulse_t CUE_READY[]   = {{150u, 0.5f}, {150u, 0.5f}};
+static const pulse_t CUE_ARM[]     = {{400u, 1.0f}};
+static const pulse_t CUE_DISARM[]  = {{150u, 0.35f}};
+static const pulse_t CUE_LIMIT[]   = {{60u, 0.3f}};
+static const pulse_t CUE_REFUSED[] = {{60u, 0.6f}, {60u, 0.6f}, {60u, 0.6f}};
 
 #define RUMBLE_QUEUE 16u
 static pulse_t rumble_queue[RUMBLE_QUEUE];  // gaps are strength 0
@@ -49,6 +55,9 @@ static float speed_limit_mph = GAMEPAD_SPEED_LIMIT_START_MPH;
 static uint16_t previous_buttons;
 static bool cue_ready_state;
 static bool cue_armed_state;
+static uint32_t mode_hold_start_us;
+static bool mode_holding;
+static bool mode_hold_done;  // asked once this hold; release to ask again
 
 static float clampf(float value, float low, float high) {
     if (value < low) return low;
@@ -74,14 +83,14 @@ static void send_packet(uint8_t type, const uint8_t* payload, uint8_t length, ui
     vehicle_accept_packet(&packet, now_us);
 }
 
-static void send_command(float steering_deg, float speed_mph, float bench_brake_percent,
+static void send_command(float steering_deg, float speed_mph, float brake_percent,
                          uint32_t now_us) {
     uint8_t payload[PROTO_DRIVE_PAYLOAD];
     proto_put_f32(&payload[0], steering_deg);
     proto_put_f32(&payload[4],
                   clampf(speed_mph, 0.0f, SPEED_COMMAND_MAX_MPH) * MPH_TO_METERS_PER_SECOND);
-    // The bench firmware reads the brake as a signed motor rate.
-    proto_put_f32(&payload[8], bench_brake_percent / 100.0f);
+    // Bench mode reads the brake as a signed motor rate.
+    proto_put_f32(&payload[8], brake_percent / 100.0f);
     send_packet(PROTO_TYPE_DRIVE, payload, sizeof(payload), now_us);
 }
 
@@ -110,6 +119,32 @@ static void rumble_update(uint32_t now_us) {
     gamepad_set_rumble(rumble_playing ? rumble_queue[rumble_head].strength : 0.0f);
 }
 
+static void send_trim(float step_deg, uint32_t now_us) {
+    uint8_t payload[PROTO_STEER_TRIM_PAYLOAD];
+    proto_put_f32(payload, step_deg);
+    send_packet(PROTO_TYPE_STEER_TRIM, payload, sizeof(payload), now_us);
+}
+
+// Holding Circle + Triangle for GAMEPAD_MODE_HOLD_US switches vehicle <-> bench mode
+// (calibration -> vehicle). Circle keeps it disarmed throughout. If the board accepts,
+// it reboots right away; if the car is moving it refuses, and the pad buzzes three times.
+static void update_mode_switch(uint16_t buttons, uint32_t now_us) {
+    if ((buttons & BTN_MODE_SWITCH) != BTN_MODE_SWITCH || armed) {
+        mode_holding   = false;
+        mode_hold_done = false;
+        return;
+    }
+    if (!mode_holding) {
+        mode_holding       = true;
+        mode_hold_start_us = now_us;
+    }
+    if (mode_hold_done || (uint32_t)(now_us - mode_hold_start_us) < GAMEPAD_MODE_HOLD_US) return;
+    mode_hold_done     = true;
+    const uint8_t mode = teleop_mode == MODE_VEHICLE ? MODE_BENCH : MODE_VEHICLE;
+    send_packet(PROTO_TYPE_MODE, &mode, 1u, now_us);  // returns only if refused
+    RUMBLE_CUE(CUE_REFUSED);
+}
+
 // controls.py's RumbleCues: "ready" once connected and the firmware accepts
 // commands, then "arm" and "disarm" as arming changes.
 static void update_cues(bool connected) {
@@ -126,11 +161,16 @@ static void update_cues(bool connected) {
     cue_armed_state = armed && connected;
 }
 
-// No screen: the lightbar shows arming (red armed, blue disarmed) and the
-// board LED shows the controller (off: none, on: connected, blinking: armed).
+// No screen: the lightbar shows arming and the mode (red armed; disarmed, blue in
+// vehicle mode, amber in bench mode, green in calibration mode) and the board LED
+// shows the controller (off: none, on: connected, blinking: armed).
 static void update_indicators(bool connected, uint32_t now_us) {
     if (armed)
         gamepad_set_lightbar(255u, 0u, 0u);
+    else if (BENCH_MODE)
+        gamepad_set_lightbar(255u, 100u, 0u);
+    else if (CALIBRATE_MODE)
+        gamepad_set_lightbar(0u, 64u, 0u);
     else
         gamepad_set_lightbar(0u, 0u, 64u);
     const bool blink_on = ((now_us / 125000u) & 1u) != 0u;
@@ -172,25 +212,31 @@ static void update_command(const gamepad_state_t* pad, uint32_t now_us) {
         speed_limit_mph = fmaxf(GAMEPAD_SPEED_STEP_MPH, speed_limit_mph - GAMEPAD_SPEED_STEP_MPH);
     }
     if (speed_limit_mph != previous_limit) RUMBLE_CUE(CUE_LIMIT);
+    update_mode_switch(pad->buttons, now_us);
+    // Positive steering angle is a left turn, and pushing the stick left
+    // gives a negative X; D-pad left always trims left.
+    const float steer_sign = GAMEPAD_INVERT_STEERING ? -1.0f : 1.0f;
+    float trim             = 0.0f;
+    if (pressed & BTN_TRIM_LEFT) trim += steer_sign * GAMEPAD_STEER_TRIM_STEP_DEG;
+    if (pressed & BTN_TRIM_RIGHT) trim -= steer_sign * GAMEPAD_STEER_TRIM_STEP_DEG;
+    if (trim != 0.0f) send_trim(trim, now_us);
     if (pressed & BTN_CLUTCH) {
         clutches_engaged     = !clutches_engaged;
         const uint8_t engage = clutches_engaged ? 1u : 0u;
         send_packet(PROTO_TYPE_CLUTCH, &engage, 1u, now_us);
     }
 
-    // Positive steering angle is a left turn, and pushing the stick left
-    // gives a negative X.
-    const float steer_sign = GAMEPAD_INVERT_STEERING ? -1.0f : 1.0f;
     const float steering =
         -steer_sign * deadzone(pad->steer, GAMEPAD_STICK_DEADZONE) * GAMEPAD_MAX_STEER_DEG;
     // Right stick: brake motor rate, up toward applied.
     const float bench_brake =
         deadzone(pad->brake_stick, GAMEPAD_STICK_DEADZONE) * MAX_BRAKE_PERCENT;
     // Either brake input cuts throttle (the firmware's interlock only sees
-    // the stick).
+    // the one it's sent).
     const bool throttle_cut = !armed || brake > BRAKE_THROTTLE_INTERLOCK_PERCENT ||
                               bench_brake > BRAKE_THROTTLE_INTERLOCK_PERCENT;
-    send_command(steering, throttle_cut ? 0.0f : throttle * speed_limit_mph, bench_brake, now_us);
+    send_command(steering, throttle_cut ? 0.0f : throttle * speed_limit_mph,
+                 BENCH_MODE ? bench_brake : brake, now_us);
 }
 
 void gamepad_control_init(void) {

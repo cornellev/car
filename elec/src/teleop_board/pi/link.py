@@ -1,11 +1,13 @@
-"""Serial link to the RP2040: streams commands and collects telemetry."""
+"""Serial link to the RP2040: streams commands and collects telemetry, and
+switches the firmware's run-time mode (set_mode)."""
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Iterator, Optional
 
 import serial
 from serial.tools import list_ports
@@ -19,12 +21,37 @@ BAUD = 115200
 # The firmware times out 500 ms after the last DRIVE or FAILSAFE message.
 MIN_SEND_HZ = 5.0
 
+# Mode switching. The board reboots into the new mode, so its USB serial port
+# disappears and comes back (about 1-3 s). The timeout also covers the
+# firmware refusing for 3 s after throttle was last on: MODE is resent until then.
+MODE_SWITCH_TIMEOUT_S = 10.0
+MODE_RESEND_S = 0.5
+TELEMETRY_WAIT_S = 2.0   # an open port with the firmware running has telemetry by then
+REOPEN_RETRY_S = 0.2
+
 
 def find_port() -> Optional[str]:
     for port in list_ports.comports():
         if port.vid == RPI_USB_VID:
             return port.device
     return None
+
+
+def _new_serial(port: str) -> serial.Serial:
+    """A closed serial.Serial set up for the RP2040; call open() on it."""
+    port_serial = serial.Serial()
+    port_serial.port = port
+    port_serial.baudrate = BAUD
+    port_serial.timeout = 0.05
+    port_serial.write_timeout = 0.2
+    port_serial.dtr = True  # firmware only sends telemetry while DTR is set
+    return port_serial
+
+
+def open_serial(port: str) -> serial.Serial:
+    port_serial = _new_serial(port)
+    port_serial.open()
+    return port_serial
 
 
 @dataclass
@@ -43,12 +70,7 @@ class VehicleLink:
         if send_hz < MIN_SEND_HZ:
             raise ValueError(f"send rate must be at least {MIN_SEND_HZ} Hz "
                              "(firmware drops commands older than 500 ms)")
-        self._serial = serial.Serial()
-        self._serial.port = port
-        self._serial.baudrate = BAUD
-        self._serial.timeout = 0.05
-        self._serial.write_timeout = 0.2
-        self._serial.dtr = True  # firmware only sends telemetry while DTR is set
+        self._serial = _new_serial(port)
         self._period = 1.0 / send_hz
         self._send_commands = send_commands
 
@@ -103,7 +125,7 @@ class VehicleLink:
                     brake_percent: float, signed_brake: bool = False) -> None:
         """Streams this command (operator units; protocol.encode_command
         converts them to m/s and a brake fraction); also ends any failsafe
-        request. signed_brake (bench firmware only) lets brake_percent go to
+        request. signed_brake (bench mode only) lets brake_percent go to
         -100: a motor rate toward released."""
         with self._lock:
             self._steering_deg = steering_deg
@@ -119,7 +141,7 @@ class VehicleLink:
             self._failsafe_reason = reason
 
     def set_clutches(self, engaged: Optional[bool]) -> None:
-        """Bench and calibration firmware only: also stream a clutch message
+        """Bench and calibrate modes only: also stream a clutch message
         (engage or release) after each command. None stops sending them."""
         with self._lock:
             self._clutches = engaged
@@ -145,7 +167,7 @@ class VehicleLink:
     def waiting_hint(self) -> str:
         """Why there may be no telemetry, for "waiting for telemetry" lines."""
         if self.stats.bad_frames or self.stats.ignored_frames:
-            return ("data arrives but none is protocol 4 telemetry: firmware older "
+            return (f"data arrives but none is protocol {protocol.VERSION} telemetry: firmware older "
                     "than this script? reflash it")
         return "is the RP2040 running the firmware?"
 
@@ -205,3 +227,169 @@ class VehicleLink:
         except (serial.SerialException, OSError) as error:
             self.error = error
             self._stop.set()
+
+
+# ---- mode switching ------------------------------------------------------
+
+class ModeSwitchError(RuntimeError):
+    """The board didn't end up in the requested mode."""
+
+
+@dataclass(frozen=True)
+class ModeSwitch:
+    port: str                     # where the board is now (it can move on re-enumeration)
+    telemetry: protocol.Telemetry  # first telemetry in the requested mode
+    previous: int                 # MODE_* before the switch
+
+    @property
+    def changed(self) -> bool:
+        return self.previous != self.telemetry.mode
+
+
+def _read_telemetry(port_serial, parser: protocol.FrameParser) -> Optional[protocol.Telemetry]:
+    """One read: the newest valid telemetry in it, or None. Lets the port's
+    SerialException/OSError through (the board went away)."""
+    data = port_serial.read(port_serial.in_waiting or 1)
+    newest = None
+    for frame in parser.feed(data):
+        if frame.type == protocol.TYPE_TELEMETRY:
+            try:
+                newest = protocol.Telemetry.from_payload(frame.payload)
+            except ValueError:
+                pass
+    return newest
+
+
+def wait_telemetry(port_serial, seconds: float) -> Optional[protocol.Telemetry]:
+    """The first valid telemetry on an open port within seconds, or None."""
+    parser = protocol.FrameParser()
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        telemetry = _read_telemetry(port_serial, parser)
+        if telemetry is not None:
+            return telemetry
+    return None
+
+
+def _close_quietly(port_serial) -> None:
+    try:
+        port_serial.close()
+    except (serial.SerialException, OSError):
+        pass
+
+
+def _refused(latest: protocol.Telemetry, age: float, mode: int, timeout: float) -> str:
+    wanted = protocol.mode_name(mode)
+    if age > 1.0:
+        return (f"the RP2040 stopped responding after the request for {wanted} mode, but its "
+                f"serial port didn't drop; reset or power-cycle it (it then starts in "
+                "vehicle mode)")
+    rpm = max(latest.rpm_front_left, latest.rpm_front_right, latest.rpm_back_left,
+              latest.rpm_back_right)
+    if rpm > protocol.MODE_SWITCH_MAX_RPM:
+        why = f"a wheel is turning ({rpm:.0f} rpm)"
+    elif latest.throttle_fraction > 0.0:
+        why = f"the throttle is on ({latest.throttle_percent:.0f}%)"
+    else:
+        why = ("the vehicle may be moving (a wheel above "
+               f"{protocol.MODE_SWITCH_MAX_RPM:g} rpm or throttle in the last 3 s)")
+    return (f"the board refused {wanted} mode for {timeout:g} s and is still in "
+            f"{latest.mode_name} mode: {why}")
+
+
+def set_mode(port: str, mode: int, timeout: float = MODE_SWITCH_TIMEOUT_S,
+             open_port: Callable[[str], object] = open_serial,
+             find: Callable[[], Optional[str]] = find_port) -> ModeSwitch:
+    """Puts the board in mode (protocol.MODE_*) and returns once its telemetry
+    shows it. Returns at once if it's already there. Otherwise sends MODE
+    (again every MODE_RESEND_S while the board still answers in the old mode),
+    waits for the port to drop as the board reboots, then reopens it (or the
+    RP2040 port find() reports, if the path changed) and checks the new mode.
+
+    Raises ModeSwitchError if the board refuses until the timeout (the
+    vehicle may be moving), comes back in another mode, or doesn't come back;
+    and the port's SerialException (an OSError) if it can't be opened at all.
+    Don't run it while another program has the port open."""
+    protocol.encode_mode(mode)  # ValueError for a mode that doesn't exist
+    wanted = protocol.mode_name(mode)
+    deadline = time.monotonic() + timeout
+    port_serial = open_port(port)
+    try:
+        latest = wait_telemetry(port_serial, min(TELEMETRY_WAIT_S, timeout))
+        if latest is None:
+            raise ModeSwitchError(f"no telemetry from the RP2040 on {port}: is it running "
+                                  "the firmware?")
+        previous = latest.mode
+        if latest.mode == mode:
+            return ModeSwitch(port, latest, previous)
+        latest_time = time.monotonic()
+        parser = protocol.FrameParser()
+        next_send = 0.0
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                raise ModeSwitchError(_refused(latest, now - latest_time, mode, timeout))
+            try:
+                if now >= next_send:
+                    # A leading 0x00 ends any partial frame on the board's side.
+                    port_serial.write(b"\x00" + protocol.encode_mode(mode))
+                    next_send = now + MODE_RESEND_S
+                telemetry = _read_telemetry(port_serial, parser)
+            except (serial.SerialException, OSError):
+                break  # the port dropped: the board is rebooting into the new mode
+            if telemetry is not None:
+                latest, latest_time = telemetry, time.monotonic()
+                if telemetry.mode == mode:
+                    return ModeSwitch(port, telemetry, previous)
+    finally:
+        _close_quietly(port_serial)
+
+    # Rebooting: retry the same path (it usually comes back unchanged) and
+    # whatever RP2040 port is listed, until the board answers.
+    while time.monotonic() < deadline:
+        for candidate in dict.fromkeys(p for p in (port, find()) if p):
+            try:
+                port_serial = open_port(candidate)
+            except (serial.SerialException, OSError):
+                continue
+            try:
+                telemetry = wait_telemetry(
+                    port_serial, max(0.0, min(TELEMETRY_WAIT_S, deadline - time.monotonic())))
+            except (serial.SerialException, OSError):
+                telemetry = None  # opened while it was still going away
+            finally:
+                _close_quietly(port_serial)
+            if telemetry is None:
+                continue
+            if telemetry.mode != mode:
+                raise ModeSwitchError(f"the board rebooted but came back in "
+                                      f"{telemetry.mode_name} mode, not {wanted}")
+            return ModeSwitch(candidate, telemetry, previous)
+        time.sleep(REOPEN_RETRY_S)
+    raise ModeSwitchError(f"the RP2040 rebooted for {wanted} mode but didn't come back on "
+                          f"{port} within {timeout:g} s; check the USB cable, or "
+                          "power-cycle it (it then starts in vehicle mode)")
+
+
+@contextlib.contextmanager
+def temporary_mode(port: str, mode: int, restore: int = protocol.MODE_VEHICLE,
+                   report: Callable[[str], None] = print,
+                   switch: Callable[..., ModeSwitch] = set_mode) -> Iterator[ModeSwitch]:
+    """Switches to mode for the with block, then back to restore (vehicle
+    mode) however the block ends, Ctrl+C included. A failed switch back is
+    reported, not raised: a power cycle also returns the board to vehicle mode."""
+    result = switch(port, mode)
+    if result.changed:
+        report(f"switched the board from {protocol.mode_name(result.previous)} to "
+               f"{protocol.mode_name(mode)} mode")
+    try:
+        yield result
+    finally:
+        try:
+            back = switch(result.port, restore)
+            if back.changed:
+                report(f"switched the board back to {protocol.mode_name(restore)} mode")
+        except (ModeSwitchError, OSError) as error:
+            report(f"COULDN'T SWITCH BACK TO {protocol.mode_name(restore).upper()} MODE: "
+                   f"{error}\n  run: python3 mode.py {protocol.mode_name(restore)}  "
+                   "(or power-cycle the board: it always starts in vehicle mode)")

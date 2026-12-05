@@ -1,9 +1,10 @@
 #!/bin/sh
 # Flash the RP2040 from the Pi: sh flash.sh [firmware.uf2]
 # Reboots the board into BOOTSEL over USB (1200-baud touch), copies the UF2 and
-# waits for the firmware to come back. Rebooting releases both clutches.
+# waits for the firmware to come back. Rebooting releases both clutches, and
+# the board starts in vehicle mode (python3 mode.py switches modes).
 # Default: ~/teleop_board.uf2 (where deploy_pi.ps1 -Firmware puts it), else,
-# run from the monorepo (elec/src/teleop_board/pi), the vehicle firmware in
+# run from the monorepo (elec/src/teleop_board/pi), the firmware in
 # elec/build/src/teleop_board/.
 set -eu
 
@@ -51,4 +52,4 @@ echo "copying $(basename "$UF2") to $MNT"
 $SUDO cp "$UF2" "$MNT/"
 sync
 wait_for "$PORT" 15 || { echo "firmware didn't come back on $PORT" >&2; exit 1; }
-echo "flashed; RP2040 running again on $PORT (clutches released)"
+echo "flashed; RP2040 running again on $PORT in vehicle mode (clutches released)"

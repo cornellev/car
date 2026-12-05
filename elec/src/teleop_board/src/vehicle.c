@@ -66,12 +66,12 @@ static bool throttle_seen;     // throttle output was ever above zero
 static uint32_t last_throttle_on_us;
 static uint32_t failsafe_start_us;
 static float failsafe_start_brake;
-// Bench firmware: clutch messages from the host can release the clutches
-// after the first command. Calibration firmware: the clutches engage only
-// when a clutch message asks. Always true in the vehicle firmware.
-static bool clutches_requested = !CALIBRATE_MODE;
+// Bench mode: clutch messages from the host can release the clutches
+// after the first command. Calibration mode: the clutches engage only
+// when a clutch message asks. Always true in vehicle mode.
+static bool clutches_requested;  // set in vehicle_init(): the mode is known by then
 static bool clutches_engaged;
-// Steering 0 deg (STEER_AUTO_ZERO, every build): the sensor
+// Steering 0 deg (STEER_AUTO_ZERO, every mode): the sensor
 // voltage once it has held steady for STEER_ZERO_SETTLE_US after the clutches
 // engage, lost whenever they release.
 static bool steer_steady;  // the reading has stayed near steer_steady_voltage
@@ -103,11 +103,11 @@ static uint32_t brake_steps_us;
 
 // The voltages that read as 0% and 100%. brake_rest_v is the averaged reading
 // while the clutches are released, latched when they engage; brake_full_v is
-// set by the auto-calibration (vehicle firmware only).
+// set by the auto-calibration (vehicle mode only).
 static bool brake_rest_valid;
 static float brake_rest_v;
 static float brake_full_v;
-// Vehicle firmware: BRAKE_AUTOCAL_BITE_BACKOFF_STEPS short of brake_steps
+// Vehicle mode: BRAKE_AUTOCAL_BITE_BACKOFF_STEPS short of brake_steps
 // where the auto-calibration push first read BRAKE_AUTOCAL_BITE_RISE_V above
 // rest (the end of the pedal's free travel). It steps back to here, and
 // normal control never releases past it.
@@ -293,7 +293,7 @@ static void update_steering(uint32_t now_us, bool sensor_ok) {
                 1.0f / (float)STEER_LOOP_HZ, now_us);
 }
 
-// Bench and calibration builds: the commanded angle sets the step rate, 0 at
+// Bench and calibration modes: the commanded angle sets the step rate, 0 at
 // center up to OPEN_LOOP_STEER_MAX_STEPS_PER_S at full travel. No sensor
 // feedback, limits or progress checks.
 static void update_steering_open_loop(uint32_t now_us) {
@@ -423,8 +423,8 @@ static void brake_count_steps(uint32_t now_us) {
 }
 
 // Every brake step rate goes through here: the high-watermark filter, then
-// the push cap (BRAKE_PUSH_MAX_STEPS). The vehicle firmware latches an
-// overtravel fault at the cap; the bench build only stops pushing. Once
+// the push cap (BRAKE_PUSH_MAX_STEPS). Vehicle mode latches an
+// overtravel fault at the cap; bench mode only stops pushing. Once
 // calibrated, releasing stops at the bite point: past it the pressure can't
 // fall further, and the travel would have to be pushed through again.
 static float brake_limit_rate(float rate, uint32_t now_us) {
@@ -466,7 +466,7 @@ static void brake_autocal_finish(bool command_active) {
     if (!command_active) failsafe_start_brake = BRAKE_FAILSAFE_PERCENT;
 }
 
-// Vehicle firmware: runs on each brake update until it is done or has failed
+// Vehicle mode: runs on each brake update until it is done or has failed
 // (see BRAKE_AUTOCAL_* in config.h). The clutches are engaged whenever this
 // runs.
 static void brake_autocal_update(uint32_t now_us, bool sensor_ok, bool command_active) {
@@ -605,6 +605,7 @@ static void update_brake_open_loop(uint32_t now_us) {
 
 void vehicle_init(void) {
     memset(&state, 0, sizeof(state));
+    clutches_requested = !CALIBRATE_MODE;
     pid_init(&speed_pid, SPEED_PID_KP, SPEED_PID_KI, SPEED_PID_KD, SPEED_PID_OUT_MIN,
              SPEED_PID_OUT_MAX);
     pid_init(&steering.pid, STEER_PID_KP, STEER_PID_KI, STEER_PID_KD, STEER_PID_OUT_MIN,
@@ -616,13 +617,24 @@ void vehicle_init(void) {
     hal_throttle_pwm_set(0.0f);
 }
 
+static bool vehicle_may_be_moving(uint32_t now_us);
+
 bool vehicle_accept_packet(const proto_packet_t* packet, uint32_t now_us) {
+    // A mode request reboots into that mode, only while stopped. It isn't a command:
+    // it neither engages the clutches nor keeps the link alive.
+    if (packet->type == PROTO_TYPE_MODE && packet->length == PROTO_MODE_PAYLOAD) {
+        const uint8_t mode = packet->payload[0];
+        if (!mode_valid(mode) || mode == teleop_mode || vehicle_may_be_moving(now_us)) {
+            return false;
+        }
+        mode_reboot_into(mode);
+    }
     const bool is_drive = packet->type == PROTO_TYPE_DRIVE && packet->length == PROTO_DRIVE_PAYLOAD;
     // A failsafe message keeps the link alive but asks for the same braking as
     // a comms timeout. Its reason byte is informational.
     const bool is_failsafe =
         packet->type == PROTO_TYPE_FAILSAFE && packet->length == PROTO_FAILSAFE_PAYLOAD;
-    // Clutch messages are honored by the bench and calibration builds only, and don't count as
+    // Clutch messages are honored by the bench and calibration modes only, and don't count as
     // commands: they neither engage the clutches nor keep the link alive.
     const bool is_clutch = (BENCH_MODE || CALIBRATE_MODE) && packet->type == PROTO_TYPE_CLUTCH &&
                            packet->length == PROTO_CLUTCH_PAYLOAD;
@@ -670,7 +682,7 @@ bool vehicle_accept_packet(const proto_packet_t* packet, uint32_t now_us) {
     // No reverse: a negative speed asks for zero throttle.
     state.target_speed_mph =
         clampf(speed_mps * METERS_PER_SECOND_TO_MPH, 0.0f, SPEED_COMMAND_MAX_MPH);
-    // The bench build reads the brake as a signed open-loop rate: negative steps toward released.
+    // Bench mode reads the brake as a signed open-loop rate: negative steps toward released.
     state.target_brake_percent =
         clampf(brake_fraction * BRAKE_PERCENT_DENOMINATOR,
                BENCH_MODE ? -BRAKE_PERCENT_DENOMINATOR : 0.0f, BRAKE_PERCENT_DENOMINATOR);
@@ -730,8 +742,8 @@ void vehicle_update(uint32_t now_us) {
 
     // The clutches are the only thing holding the steering wheel and brake
     // pedal. Released until the first command so both can be moved by hand;
-    // from then on engaged until reset, including after comms are lost. The
-    // bench build can also release them on request (clutch messages).
+    // from then on engaged until reset, including after comms are lost. In
+    // bench mode they can also be released them on request (clutch messages).
     const bool was_engaged = clutches_engaged;
     clutches_engaged       = command_seen && clutches_requested;
     hal_clutches_set(clutches_engaged);
@@ -770,7 +782,7 @@ void vehicle_update(uint32_t now_us) {
         steer_zeroed ? (state.steering_voltage - steer_zero_voltage) / STEER_SENSOR_V_PER_DEG
                      : 0.0f;
     // Until the auto-calibration has set 100% (never, in the bench and
-    // calibration builds) the brake reads as 0%.
+    // calibration modes) the brake reads as 0%.
     state.brake_percent = brake.calibrated
                               ? sensor_value(state.brake_voltage, brake_rest_v, brake_full_v, 0.0f,
                                              BRAKE_PERCENT_DENOMINATOR)
@@ -825,7 +837,7 @@ void vehicle_update(uint32_t now_us) {
                 if (ramp >= 1.0f) failsafe_start_brake = BRAKE_FAILSAFE_PERCENT;
             }
             // The open-loop bench brake has no limits to ramp against, and the
-            // calibration build never drives the brake: hold it.
+            // calibration mode never drives the brake: hold it.
             if (BENCH_MODE || CALIBRATE_MODE) {
                 axis_hold(&brake, state.brake_percent);
             } else {
@@ -839,8 +851,8 @@ void vehicle_update(uint32_t now_us) {
         // Never drive against the brake, or without working brake and
         // steering: invalid readings block throttle until they recover,
         // latched faults until reset, and an uncalibrated axis always.
-        // The bench build keeps only the brake interlock (and the comms
-        // timeout above); the calibration build never applies throttle.
+        // Bench mode keeps only the brake interlock (and the comms
+        // timeout above); calibration mode never applies throttle.
         const bool throttle_blocked =
             CALIBRATE_MODE || state.target_brake_percent > BRAKE_THROTTLE_INTERLOCK_PERCENT ||
             (!BENCH_MODE && (!brake.calibrated || !brake_sensor_ok || brake.faults != 0u ||

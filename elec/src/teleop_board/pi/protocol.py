@@ -1,4 +1,4 @@
-"""USB CDC framing shared with the teleop board firmware (protocol version 4).
+"""USB CDC framing shared with the teleop board firmware (protocol version 5).
 
 Mirrors ../src/protocol.c and make_telemetry() in ../main.c. Every frame is
 COBS-encoded and ends in one 0x00 byte; decoded it is [type u8][payload].
@@ -8,11 +8,16 @@ has a fixed payload length, so a frame of the wrong length is ignored.
 
     type  direction     payload
     1     host->board   DRIVE: f32 steering deg (+ = left), f32 speed m/s (>= 0),
-                        f32 brake 0..1 of full (bench firmware: -1..1 motor rate)
+                        f32 brake 0..1 of full (bench mode: -1..1 motor rate)
     2     board->host   TELEMETRY, 20 Hz, 48 bytes (Telemetry.from_payload)
     3     host->board   FAILSAFE: u8 reason
-    4     host->board   CLUTCH: u8 0 release / 1 engage (bench and calibration firmware)
+    4     host->board   CLUTCH: u8 0 release / 1 engage (bench and calibrate modes)
     5     host->board   STEER_TRIM: f32 degree step, + = left
+    6     host->board   MODE: u8 MODE_*; the board reboots into it (link.set_mode)
+
+There is one firmware with three run-time modes (MODE_*). It always boots in
+vehicle mode; a MODE message reboots it into another, so its USB serial port
+drops and comes back. Telemetry byte 46 reports the current mode.
 
 The operator side of this package thinks in mph and percent; encode_command()
 converts to the wire's SI units, and Telemetry keeps SI fields with mph,
@@ -26,12 +31,13 @@ import struct
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
-VERSION = 4  # PROTO_VERSION, reported in telemetry
+VERSION = 5  # PROTO_VERSION, reported in telemetry (5: modes)
 TYPE_DRIVE = 1
 TYPE_TELEMETRY = 2
 TYPE_FAILSAFE = 3
-TYPE_CLUTCH = 4  # bench and calibration firmware only; the vehicle firmware ignores it
+TYPE_CLUTCH = 4  # bench and calibrate modes only; vehicle mode ignores it
 TYPE_STEER_TRIM = 5  # shifts steering 0 deg by a step
+TYPE_MODE = 6  # reboot into a mode (src/mode.h), only while stopped
 
 # Failsafe message reasons (informational; the firmware brakes the same way).
 FAILSAFE_REASON_CONTROLLER_LOST = 1
@@ -41,6 +47,7 @@ DRIVE_PAYLOAD = 12
 FAILSAFE_PAYLOAD = 1
 CLUTCH_PAYLOAD = 1
 STEER_TRIM_PAYLOAD = 4
+MODE_PAYLOAD = 1
 TELEMETRY_PAYLOAD = 48
 MAX_PAYLOAD = TELEMETRY_PAYLOAD
 
@@ -56,12 +63,20 @@ MAX_ENCODED = cobs_max_encoded(1 + MAX_PAYLOAD) + 1
 
 MPH_TO_MPS = 0.44704
 
-# Firmware builds (FIRMWARE_BUILD in config.h).
-FIRMWARE_VEHICLE = 0
-FIRMWARE_BENCH = 1
-FIRMWARE_CALIBRATE = 2
-FIRMWARE_GAMEPAD = 3  # bench firmware that also takes a gamepad on J11
-FIRMWARE_UNKNOWN = -1
+# Run-time modes (MODE_* in src/mode.h), reported in telemetry byte 46.
+MODE_VEHICLE = 0    # every safety check on; the only mode to drive in. Boots in it.
+MODE_BENCH = 1      # throttle interlocks off, steering and brake open loop
+MODE_CALIBRATE = 2  # for calibrate.py: no throttle, brake held, steering jog
+MODE_UNKNOWN = -1
+MODE_NAMES = {MODE_VEHICLE: "vehicle", MODE_BENCH: "bench", MODE_CALIBRATE: "calibrate"}
+# The firmware refuses a MODE message while a wheel turns faster than this, or
+# within 3 s of throttle (FAILSAFE_MOVING_RPM and the throttle hold-off).
+MODE_SWITCH_MAX_RPM = 5.0
+
+
+def mode_name(mode: int) -> str:
+    """'vehicle', 'bench' or 'calibrate'; 'unknown (n)' for anything else."""
+    return MODE_NAMES.get(mode, f"unknown ({mode})")
 
 STATUS_COMMAND_ACTIVE = 0x0001
 STATUS_STEER_SENSOR_OK = 0x0002
@@ -80,7 +95,7 @@ STATUS_STEER_UNCALIBRATED = 0x0400
 STATUS_BRAKE_UNCALIBRATED = 0x0800   # vehicle: before the first command or scale failed; always set on bench
 STATUS_HOST_LINK_ACTIVE = 0x1000     # any valid message within the timeout
 STATUS_FAILSAFE_REQUESTED = 0x2000   # latest message was a failsafe request
-STATUS_BENCH_MODE = 0x4000           # bench firmware: throttle interlocks off, steering and brake open loop
+STATUS_BENCH_MODE = 0x4000           # bench mode: throttle interlocks off, steering and brake open loop
 STATUS_CLUTCHES_ENGAGED = 0x8000     # clutch outputs driven to engage
 
 # Signed volts per degree of left turn (STEER_SENSOR_V_PER_DEG); calibrate.py
@@ -180,8 +195,8 @@ def encode_command(steering_deg: float, speed_mph: float, brake_percent: float,
                    brake_min: float = 0.0) -> bytes:
     """DRIVE frame from operator units: steering degrees (+ = left), speed mph,
     brake percent. Clamped to the firmware's limits (non-finite values to 0),
-    then sent as m/s and a 0..1 brake fraction. The bench firmware reads the
-    brake as a signed motor rate; pass brake_min=-BRAKE_MAX_PERCENT for it."""
+    then sent as m/s and a 0..1 brake fraction. Bench mode reads the brake as
+    a signed motor rate; pass brake_min=-BRAKE_MAX_PERCENT for it."""
     steering = _clamp(steering_deg, steer_min, steer_max)
     speed = _clamp(speed_mph, 0.0, speed_max) * MPH_TO_MPS
     brake = _clamp(brake_percent, brake_min, BRAKE_MAX_PERCENT) / 100.0
@@ -195,19 +210,30 @@ def encode_failsafe(reason: int) -> bytes:
 
 
 def encode_clutch(engaged: bool) -> bytes:
-    """Bench and calibration firmware only: engage or release the clutches.
+    """Bench and calibrate modes only: engage or release the clutches.
     Doesn't keep the link alive."""
     return encode_frame(TYPE_CLUTCH, struct.pack("<B", 1 if engaged else 0))
 
 
 def encode_steer_trim(step_deg: float) -> bytes:
     """Shifts steering 0 deg by step_deg (+ = left) and the limits with it,
-    once per message. The firmware caps the total and clears it on reset (the
-    bench firmware also on each clutch engage). Doesn't keep the link alive.
+    once per message. The firmware caps the total and clears it on reset (bench
+    mode also on each clutch engage). Doesn't keep the link alive.
     One step never needs to exceed the full trim range, so it's clamped to
     that (a non-finite step to 0)."""
     span = 2.0 * STEER_TRIM_MAX_DEG
     return encode_frame(TYPE_STEER_TRIM, struct.pack("<f", _clamp(step_deg, -span, span)))
+
+
+def encode_mode(mode: int) -> bytes:
+    """Asks the board to reboot into mode (MODE_*). The firmware ignores it,
+    without a reply, if the mode is already running or the vehicle may be
+    moving; link.set_mode() sends it and waits for the result. It isn't a
+    command: it neither engages the clutches nor keeps the link alive."""
+    if mode not in MODE_NAMES:
+        raise ValueError(f"unknown mode {mode!r}; expected one of "
+                         f"{', '.join(f'{m} ({n})' for m, n in MODE_NAMES.items())}")
+    return encode_frame(TYPE_MODE, struct.pack("<B", mode))
 
 
 _TELEMETRY = struct.Struct("<ffffffffHffiBB")
@@ -229,7 +255,7 @@ class Telemetry:
     brake_volts: float
     # Brake motor steps past where the clutches engaged (+ = applying).
     brake_steps: int = 0
-    firmware: int = FIRMWARE_UNKNOWN  # FIRMWARE_*
+    mode: int = MODE_UNKNOWN     # MODE_*
     protocol_version: int = VERSION
 
     # Display units.
@@ -262,8 +288,16 @@ class Telemetry:
         return self.wheel_back_left * 60.0
 
     @property
-    def calibration_firmware(self) -> bool:
-        return self.firmware == FIRMWARE_CALIBRATE
+    def mode_name(self) -> str:
+        return mode_name(self.mode)
+
+    @property
+    def vehicle_mode(self) -> bool:
+        return self.mode == MODE_VEHICLE
+
+    @property
+    def calibration_mode(self) -> bool:
+        return self.mode == MODE_CALIBRATE
 
     @property
     def command_active(self) -> bool:
@@ -299,7 +333,7 @@ class Telemetry:
 
     @property
     def bench_mode(self) -> bool:
-        return bool(self.status & STATUS_BENCH_MODE)
+        return self.mode == MODE_BENCH or bool(self.status & STATUS_BENCH_MODE)
 
     @property
     def clutches_engaged(self) -> bool:
@@ -333,11 +367,11 @@ class Telemetry:
             raise ValueError(f"telemetry payload must be {TELEMETRY_PAYLOAD} bytes, "
                              f"got {len(payload)}")
         (steering, brake, fl, fr, br, bl, speed, throttle, status, steer_v, brake_v,
-         brake_steps, firmware, version) = _TELEMETRY.unpack(payload)
+         brake_steps, mode, version) = _TELEMETRY.unpack(payload)
         if version != VERSION:
             raise ValueError(f"telemetry protocol version {version}, expected {VERSION}")
         return cls(steering, brake, fl, fr, br, bl, speed, throttle, status, steer_v,
-                   brake_v, brake_steps, firmware, version)
+                   brake_v, brake_steps, mode, version)
 
 
 @dataclass(frozen=True)

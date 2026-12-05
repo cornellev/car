@@ -20,16 +20,16 @@
 #define VEHICLE_STATUS_BRAKE_OVERTRAVEL  0x0100u
 #define VEHICLE_STATUS_BRAKE_NO_PROGRESS 0x0200u
 // Steering: STEER_CALIBRATED is 0 in config.h, so it never steps; also until
-// zeroed after the clutches engage (STEER_ZERO_SETTLE_US). Brake: the vehicle firmware's auto-calibration is
+// zeroed after the clutches engage (STEER_ZERO_SETTLE_US). Brake: vehicle mode's auto-calibration is
 // running or has failed (BRAKE_AUTOCAL_*); always set in the bench and
-// calibration builds.
+// calibration modes.
 #define VEHICLE_STATUS_STEER_UNCALIBRATED 0x0400u
 #define VEHICLE_STATUS_BRAKE_UNCALIBRATED 0x0800u
 // A valid command or failsafe message arrived within USB_COMMAND_TIMEOUT_US.
 #define VEHICLE_STATUS_HOST_LINK_ACTIVE 0x1000u
 // The latest message was a failsafe request from the host.
 #define VEHICLE_STATUS_FAILSAFE_REQUESTED 0x2000u
-// Bench build: throttle interlocks off, steering open loop (see BENCH_MODE).
+// Bench mode: throttle interlocks off, steering and brake open loop (src/mode.h).
 #define VEHICLE_STATUS_BENCH_MODE 0x4000u
 // The clutch outputs are driven to engaged.
 #define VEHICLE_STATUS_CLUTCHES_ENGAGED 0x8000u

@@ -1,4 +1,4 @@
-"""Linux evdev gamepad reader (runs on the Raspberry Pi)."""
+"""Linux evdev gamepad reader (the Pi, a Jetson or any Linux host)."""
 
 from __future__ import annotations
 

@@ -1,14 +1,12 @@
 #include <stdint.h>
 
 #include "config.h"
-#if GAMEPAD_MODE
 #include "gamepad_control.h"
-#include "usb_port.h"
-#endif
 #include "hal.h"
 #include "hardware/watchdog.h"
 #include "protocol.h"
 #include "rpm.h"
+#include "usb_port.h"
 #include "vehicle.h"
 
 #define MPH_TO_METERS_PER_SECOND 0.44704f
@@ -27,37 +25,32 @@ static uint8_t make_telemetry(uint8_t* payload) {
     proto_put_f32(&payload[34], state->steering_voltage);
     proto_put_f32(&payload[38], state->brake_voltage);
     proto_put_u32(&payload[42], (uint32_t)state->brake_steps);
-    payload[46] = (uint8_t)FIRMWARE_BUILD;
+    payload[46] = teleop_mode;
     payload[47] = (uint8_t)PROTO_VERSION;
     return PROTO_TELEMETRY_PAYLOAD;
 }
 
 int main(void) {
+    mode_init();  // first: everything below may depend on the mode
     hal_init();
     rpm_init();
     vehicle_init();
     watchdog_enable(2000u, true);
 
-#if GAMEPAD_MODE
     gamepad_control_init();
-#endif
     proto_rx_t receiver;
     proto_rx_init(&receiver);
     uint32_t last_telemetry_us = hal_time_us();
     uint32_t last_loop_us      = hal_time_us();
 
     for (;;) {
-#if GAMEPAD_MODE
-        // J11 is the Pi's link or the gamepad's, whichever is plugged in.
-        const bool pi_port = usb_port_update(hal_time_us()) == USB_PORT_DEVICE;
-        if (pi_port)
+        // J11 is a host's link (Pi or Jetson) or a gamepad's, whichever is plugged in.
+        const bool host_port = usb_port_update(hal_time_us()) == USB_PORT_DEVICE;
+        if (host_port)
             hal_led_set(false);
         else
             gamepad_control_update(hal_time_us());
-#else
-        const bool pi_port = true;
-#endif
-        if (pi_port) {
+        if (host_port) {
             int input = hal_usb_read_byte();
             while (input >= 0) {
                 proto_packet_t packet;
@@ -71,7 +64,7 @@ int main(void) {
         uint32_t now_us = hal_time_us();
         vehicle_update(now_us);
 
-        if (pi_port && hal_usb_connected() &&
+        if (host_port && hal_usb_connected() &&
             (uint32_t)(now_us - last_telemetry_us) >= TELEMETRY_PERIOD_US) {
             uint8_t payload[PROTO_TELEMETRY_PAYLOAD];
             uint8_t frame[PROTO_MAX_ENCODED];
