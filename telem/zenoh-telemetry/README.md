@@ -161,15 +161,37 @@ the Python environment:
 | `talker` | Publish shared-memory telemetry on `spi_data` at ~50 Hz |
 | `listener` | Log the JSON telemetry stream |
 | `publisher_test` | Publish the existing random `sensor1`/`sensor2` JSON at 10 Hz |
+| `fake_publisher` | Publish changing, dashboard-shaped telemetry on `spi_data` at ~50 Hz |
 | `latency_reporter` | Log `delay_ms` from `_t_publish_ns` |
 | `talkerdemo` | Publish `Hello World: N` on `topic` at 2 Hz |
 | `listenerdemo` | Log messages from `topic` |
 
-For example, run `publisher_test` and `listener` in separate terminals for a
-hardware-free smoke test. The simulated publisher retains its two-field payload
-and does not include `_t_publish_ns`; use `talker` to measure sensor latency.
-Clocks must be synchronized between machines for meaningful one-way latency.
-All commands close their Zenoh sessions on SIGINT or SIGTERM.
+For a hardware-free dashboard stream over Tailscale, configure `.env` as in
+Setup, then start the router and a local subscriber on the publisher machine:
+
+```bash
+docker compose up -d --build tailscale zenoh-router subscriber
+docker compose run --build --rm ros fake_publisher
+```
+
+In another terminal on that machine, use `docker compose logs -f subscriber`.
+On a remote tailnet machine, set `ZENOH_CONNECT` to the publisher's Tailscale
+IP and start just its Tailscale client and subscriber:
+
+```bash
+ZENOH_CONNECT=tcp/<publisher-tailscale-ip>:7447 \
+  docker compose up -d --build tailscale subscriber
+docker compose logs -f subscriber
+```
+
+`fake_publisher` emits the same full JSON field structure as `talker`, with
+finite changing values and an epoch-nanosecond `_t_publish_ns`; it does not
+need the host shared-memory writer. Values are synthetic and are for dashboard
+development only, not vehicle control or sensor calibration. Use `publisher_test`
+and `listener` instead for a minimal hardware-free transport smoke test; the
+two-field `sensor1`/`sensor2` payload is not dashboard telemetry. Clocks must
+be synchronized between machines for meaningful one-way latency. All commands
+close their Zenoh sessions on SIGINT or SIGTERM.
 
 You can also run commands in the existing Compose image:
 
