@@ -46,7 +46,7 @@ def main():
                 raise AssertionError('snapshot condition timed out')
 
             def send(can_id, body):
-                data = bytes([0, len(body)]) + body
+                data = body
                 size = next(n for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64]
                             if n >= len(data))
                 can.send(struct.pack('=IBBBB64s', can_id, size, 1, 0, 0, data))
