@@ -1,4 +1,4 @@
-"""USB CDC framing shared with the teleop board firmware (protocol version 5).
+"""USB CDC framing shared with the teleop board firmware (protocol version 6).
 
 Mirrors ../src/protocol.c and make_telemetry() in ../main.c. Every frame is
 COBS-encoded and ends in one 0x00 byte; decoded it is [type u8][payload].
@@ -7,17 +7,22 @@ checksum, sequence number or header: USB checks each packet, and each type
 has a fixed payload length, so a frame of the wrong length is ignored.
 
     type  direction     payload
-    1     host->board   DRIVE: f32 steering deg (+ = left), f32 speed m/s (>= 0),
+    1     host->board   DRIVE: f32 steering V (+ = left), f32 speed m/s (>= 0),
                         f32 brake 0..1 of full (bench mode: -1..1 motor rate)
     2     board->host   TELEMETRY, 20 Hz, 48 bytes (Telemetry.from_payload)
     3     host->board   FAILSAFE: u8 reason
     4     host->board   CLUTCH: u8 0 release / 1 engage (bench and calibrate modes)
-    5     host->board   STEER_TRIM: f32 degree step, + = left
+    5     host->board   STEER_TRIM: f32 step in volts, + = left
     6     host->board   MODE: u8 MODE_*; the board reboots into it (link.set_mode)
 
 There is one firmware with three run-time modes (MODE_*). It always boots in
 vehicle mode; a MODE message reboots it into another, so its USB serial port
 drops and comes back. Telemetry byte 46 reports the current mode.
+
+Steering on the wire (DRIVE target, STEER_TRIM step, telemetry offset 0) is in
+volts of the steering sensor away from its straight-ahead reading, + = a left
+turn: not road-wheel degrees. Straight ahead is the reading when the clutches
+engaged, and the travel is +/-STEER_LIMIT_V of it.
 
 The operator side of this package thinks in mph and percent; encode_command()
 converts to the wire's SI units, and Telemetry keeps SI fields with mph,
@@ -31,12 +36,12 @@ import struct
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
-VERSION = 5  # PROTO_VERSION, reported in telemetry (5: modes)
+VERSION = 6  # PROTO_VERSION, reported in telemetry (5: modes; 6: steering in volts)
 TYPE_DRIVE = 1
 TYPE_TELEMETRY = 2
 TYPE_FAILSAFE = 3
 TYPE_CLUTCH = 4  # bench and calibrate modes only; vehicle mode ignores it
-TYPE_STEER_TRIM = 5  # shifts steering 0 deg by a step
+TYPE_STEER_TRIM = 5  # shifts straight ahead by a step in volts
 TYPE_MODE = 6  # reboot into a mode (src/mode.h), only while stopped
 
 # Failsafe message reasons (informational; the firmware brakes the same way).
@@ -70,8 +75,11 @@ MODE_CALIBRATE = 2  # for calibrate.py: no throttle, brake held, steering jog
 MODE_UNKNOWN = -1
 MODE_NAMES = {MODE_VEHICLE: "vehicle", MODE_BENCH: "bench", MODE_CALIBRATE: "calibrate"}
 # The firmware refuses a MODE message while a wheel turns faster than this, or
-# within 3 s of throttle (FAILSAFE_MOVING_RPM and the throttle hold-off).
+# within 3 s of throttle (FAILSAFE_MOVING_RPM and the throttle hold-off), or
+# in vehicle mode while the brake (measured or target) is above
+# MODE_SWITCH_MAX_BRAKE_FRACTION: the reboot releases the brake.
 MODE_SWITCH_MAX_RPM = 5.0
+MODE_SWITCH_MAX_BRAKE_FRACTION = 0.05
 
 
 def mode_name(mode: int) -> str:
@@ -98,16 +106,15 @@ STATUS_FAILSAFE_REQUESTED = 0x2000   # latest message was a failsafe request
 STATUS_BENCH_MODE = 0x4000           # bench mode: throttle interlocks off, steering and brake open loop
 STATUS_CLUTCHES_ENGAGED = 0x8000     # clutch outputs driven to engage
 
-# Signed volts per degree of left turn (STEER_SENSOR_V_PER_DEG); calibrate.py
-# uses it to turn steering readings into degrees from straight ahead.
+# Mirror of config.h's STEER_SENSOR_V_PER_DEG (signed: sensor volts per
+# degree of left turn). Nothing on the wire uses it; calibrate.py takes its
+# size as the default and writes the measured sign back here and to config.h.
 STEER_SENSOR_V_PER_DEG = -0.006715
 # Steering window: volts either side of the straight-ahead reading
-# (STEER_LIMIT_V). The "degrees" are just volts / STEER_SENSOR_V_PER_DEG.
+# (STEER_LIMIT_V). The firmware clamps the DRIVE steering target to
+# +/-STEER_LIMIT_V; the client clamps too so the UI shows what the vehicle
+# will actually do.
 STEER_LIMIT_V = 0.7
-# Firmware clamps to these (config.h); the client clamps too so the UI
-# shows what the vehicle will actually do.
-STEER_ANGLE_MAX_DEG = STEER_LIMIT_V / abs(STEER_SENSOR_V_PER_DEG)
-STEER_ANGLE_MIN_DEG = -STEER_ANGLE_MAX_DEG
 # The firmware only zeroes steering while straight ahead reads in this range,
 # so the window can't reach the sensor's wrap-around (STEER_ZERO_V_MIN/MAX).
 STEER_SENSOR_FAULT_V_MIN = 0.1
@@ -122,8 +129,9 @@ def steer_wrap_alert(steering_volts: float) -> str:
             f"ahead must read {STEER_ZERO_V_MIN:.2f}..{STEER_ZERO_V_MAX:.2f} V so the "
             f"+/-{STEER_LIMIT_V:g} V window can't wrap around. Move the motor (clutch "
             "released, bench drive) and engage again.")
-# The firmware caps the total steering trim at this (STEER_TRIM_MAX_DEG).
-STEER_TRIM_MAX_DEG = 10.0
+# The firmware caps the total steering trim at this many volts either way
+# (10 of its old "degrees" x 0.006715 V).
+STEER_TRIM_MAX_V = 0.067
 SPEED_MAX_MPH = 10.0
 BRAKE_MAX_PERCENT = 100.0
 
@@ -180,24 +188,27 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def encode_drive(steering_deg: float, speed_mps: float, brake_fraction: float) -> bytes:
-    """DRIVE frame in wire units, as given. The firmware clamps each value and
-    drops the frame if any is non-finite. Values beyond f32 range raise
-    OverflowError; encode_command() clamps first."""
-    return encode_frame(TYPE_DRIVE, struct.pack("<fff", steering_deg, speed_mps,
+def encode_drive(steering_v: float, speed_mps: float, brake_fraction: float) -> bytes:
+    """DRIVE frame in wire units, as given: steering_v in sensor volts from
+    straight ahead (+ = left). The firmware clamps each value and drops the
+    frame if any is non-finite. Values beyond f32 range raise OverflowError;
+    encode_command() clamps first."""
+    return encode_frame(TYPE_DRIVE, struct.pack("<fff", steering_v, speed_mps,
                                                 brake_fraction))
 
 
-def encode_command(steering_deg: float, speed_mph: float, brake_percent: float,
-                   steer_min: float = STEER_ANGLE_MIN_DEG,
-                   steer_max: float = STEER_ANGLE_MAX_DEG,
+def encode_command(steering_v: float, speed_mph: float, brake_percent: float,
+                   steer_min: float = -STEER_LIMIT_V,
+                   steer_max: float = STEER_LIMIT_V,
                    speed_max: float = SPEED_MAX_MPH,
                    brake_min: float = 0.0) -> bytes:
-    """DRIVE frame from operator units: steering degrees (+ = left), speed mph,
-    brake percent. Clamped to the firmware's limits (non-finite values to 0),
-    then sent as m/s and a 0..1 brake fraction. Bench mode reads the brake as
-    a signed motor rate; pass brake_min=-BRAKE_MAX_PERCENT for it."""
-    steering = _clamp(steering_deg, steer_min, steer_max)
+    """DRIVE frame from operator units: steering in sensor volts from straight
+    ahead (+ = left), speed mph, brake percent. Clamped to the firmware's
+    limits (non-finite values to 0), then sent as m/s and a 0..1 brake
+    fraction. In bench and calibrate modes the steering value sets an
+    open-loop motor rate, its share of STEER_LIMIT_V. Bench mode reads the
+    brake as a signed motor rate; pass brake_min=-BRAKE_MAX_PERCENT for it."""
+    steering = _clamp(steering_v, steer_min, steer_max)
     speed = _clamp(speed_mph, 0.0, speed_max) * MPH_TO_MPS
     brake = _clamp(brake_percent, brake_min, BRAKE_MAX_PERCENT) / 100.0
     return encode_drive(steering, speed, brake)
@@ -215,14 +226,14 @@ def encode_clutch(engaged: bool) -> bytes:
     return encode_frame(TYPE_CLUTCH, struct.pack("<B", 1 if engaged else 0))
 
 
-def encode_steer_trim(step_deg: float) -> bytes:
-    """Shifts steering 0 deg by step_deg (+ = left) and the limits with it,
+def encode_steer_trim(step_v: float) -> bytes:
+    """Shifts straight ahead by step_v sensor volts (+ = left) and the limits with it,
     once per message. The firmware caps the total and clears it on reset (bench
     mode also on each clutch engage). Doesn't keep the link alive.
     One step never needs to exceed the full trim range, so it's clamped to
     that (a non-finite step to 0)."""
-    span = 2.0 * STEER_TRIM_MAX_DEG
-    return encode_frame(TYPE_STEER_TRIM, struct.pack("<f", _clamp(step_deg, -span, span)))
+    span = 2.0 * STEER_TRIM_MAX_V
+    return encode_frame(TYPE_STEER_TRIM, struct.pack("<f", _clamp(step_v, -span, span)))
 
 
 def encode_mode(mode: int) -> bytes:
@@ -242,7 +253,7 @@ assert _TELEMETRY.size == TELEMETRY_PAYLOAD
 
 @dataclass(frozen=True)
 class Telemetry:
-    steering_deg: float          # + = left, unclamped
+    steering_v: float            # sensor volts from straight ahead, + = left, unclamped
     brake_fraction: float        # measured brake, 0..1 of full (can read slightly below 0)
     wheel_front_left: float      # wheel speeds in rot/s (magnitudes)
     wheel_front_right: float
@@ -251,7 +262,7 @@ class Telemetry:
     speed_mps: float             # vehicle speed, rear-wheel average
     throttle_fraction: float     # throttle PWM duty, 0..1
     status: int
-    steering_volts: float
+    steering_volts: float        # raw steering sensor reading (absolute volts)
     brake_volts: float
     # Brake motor steps past where the clutches engaged (+ = applying).
     brake_steps: int = 0

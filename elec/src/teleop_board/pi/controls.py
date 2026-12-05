@@ -12,10 +12,11 @@ ARM = "start"          # Start / Options / +
 DISARM = "east"        # B (Xbox) / Circle (PS) / A (Nintendo) - right face button
 LIMIT_UP = "dpad_up"
 LIMIT_DOWN = "dpad_down"
-# Steering trim: each press shifts straight ahead this far that way.
+# Steering trim: each press shifts straight ahead this far that way, in
+# steering sensor volts (0.5 of the firmware's old "degrees").
 TRIM_LEFT = "dpad_left"
 TRIM_RIGHT = "dpad_right"
-STEER_TRIM_STEP_DEG = 0.5
+STEER_TRIM_STEP_V = 0.0035
 # Bench mode only: toggles the clutches. Back / Share / - (select button).
 CLUTCH = "select"
 
@@ -53,7 +54,7 @@ class GamepadState:
 
 @dataclass(frozen=True)
 class Command:
-    steering_deg: float
+    steering_v: float  # sensor volts from straight ahead, + = left
     speed_mph: float
     brake_percent: float
     # True: send the firmware a failsafe message instead of this command, so
@@ -63,8 +64,9 @@ class Command:
     # +100 % (toward applied), from the right stick. Sent instead of
     # brake_percent when telemetry reports bench mode.
     bench_brake_percent: float = 0.0
-    # Steering trim step to send once with this command (+ = left), 0 for none.
-    trim_deg: float = 0.0
+    # Steering trim step to send once with this command, in volts (+ = left),
+    # 0 for none.
+    trim_v: float = 0.0
     # For the display: the throttle trigger (0..1, after the deadzone), and
     # why speed_mph is 0 despite it ("" when the trigger is passed through).
     throttle_input: float = 0.0
@@ -101,10 +103,10 @@ def _deadzone(value: float, zone: float) -> float:
 
 
 class ControlMapper:
-    def __init__(self, max_speed: float, max_steer: float, speed_step: float = 0.25,
+    def __init__(self, max_speed: float, max_steer_v: float, speed_step: float = 0.25,
                  invert_steering: bool = False) -> None:
         self.max_speed = max_speed
-        self.max_steer = max_steer
+        self.max_steer_v = max_steer_v  # full stick, sensor volts from straight ahead
         self.speed_step = speed_step
         self.steer_sign = -1.0 if invert_steering else 1.0
         self.speed_limit = min(1.0, max_speed)
@@ -145,13 +147,13 @@ class ControlMapper:
         # Same sign convention as the stick, so D-pad left always trims left.
         trim = 0.0
         if TRIM_LEFT in pressed:
-            trim += self.steer_sign * STEER_TRIM_STEP_DEG
+            trim += self.steer_sign * STEER_TRIM_STEP_V
         if TRIM_RIGHT in pressed:
-            trim -= self.steer_sign * STEER_TRIM_STEP_DEG
+            trim -= self.steer_sign * STEER_TRIM_STEP_V
 
-        # Positive steering angle is a left turn (see ackermann.c), and pushing
-        # the stick left gives a negative X.
-        steering = -self.steer_sign * _deadzone(pad.steer, STICK_DEADZONE) * self.max_steer
+        # Positive steering is a left turn, and pushing the stick left gives
+        # a negative X.
+        steering = -self.steer_sign * _deadzone(pad.steer, STICK_DEADZONE) * self.max_steer_v
         bench_brake = _deadzone(pad.brake_stick, STICK_DEADZONE) * MAX_BRAKE_PERCENT
 
         # Brake works whether or not the controller is armed.
@@ -162,5 +164,5 @@ class ControlMapper:
         elif brake > BRAKE_CUTS_THROTTLE_PERCENT:
             hold = f"brake trigger above {BRAKE_CUTS_THROTTLE_PERCENT:g}%"
         return Command(steering, 0.0 if hold else throttle * self.speed_limit, brake,
-                       bench_brake_percent=bench_brake, trim_deg=trim,
+                       bench_brake_percent=bench_brake, trim_v=trim,
                        throttle_input=throttle, throttle_hold=hold)

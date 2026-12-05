@@ -18,15 +18,17 @@ import sys
 import time
 
 import protocol
-from link import VehicleLink, find_port
+from link import VehicleLink, default_port
 
 WAIT_WARN_S = 1.0
 
 
 def telemetry_dict(t: protocol.Telemetry) -> dict:
-    """Every field in the wire's SI units (fractions 0..1, rot/s, m/s, volts)."""
+    """Every field in the wire's SI units (fractions 0..1, rot/s, m/s, volts).
+    steering_v is volts from straight ahead (+ = left); steering_volts is the
+    raw sensor reading."""
     return {
-        "steering_deg": t.steering_deg,
+        "steering_v": t.steering_v,
         "brake_fraction": t.brake_fraction,
         "throttle_fraction": t.throttle_fraction,
         "speed_mps": t.speed_mps,
@@ -80,7 +82,7 @@ def format_line(t: protocol.Telemetry) -> str:
     flags.extend(f.upper() for f in t.faults)
     if t.steer_wrap_risk:
         flags.append(f"STEER-WRAP-RISK (needs {protocol.STEER_ZERO_V_MIN:.2f}..{protocol.STEER_ZERO_V_MAX:.2f} V)")
-    return (f"steer {t.steering_deg:+6.1f}° ({t.steering_volts:.3f} V)  "
+    return (f"steer {t.steering_v:+6.3f} V (sensor {t.steering_volts:.3f} V)  "
             f"brake {t.brake_percent:5.1f}% ({t.brake_volts:.3f} V, {t.brake_steps:+d} steps)  "
             f"throttle {t.throttle_percent:5.1f}%  speed {t.speed_mph:4.1f} mph  "
             f"rpm FL {t.rpm_front_left:4.0f} FR {t.rpm_front_right:4.0f} "
@@ -117,14 +119,15 @@ def stream(link: VehicleLink, mode: str) -> int:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--port", help="serial device (default: auto-detect, else /dev/ttyACM0)")
+    parser.add_argument("--port", help="serial device (default: auto-detect the teleop board, "
+                                       "else /dev/ttyACM0)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--json", action="store_true", help="print JSON lines")
     group.add_argument("--hz", action="store_true", help="print the message rate only")
     args = parser.parse_args(argv)
-    port = args.port or find_port() or "/dev/ttyACM0"
     mode = "json" if args.json else "hz" if args.hz else "line"
     try:
+        port = default_port(args.port)
         with VehicleLink(port, send_commands=False) as link:
             return stream(link, mode)
     except KeyboardInterrupt:

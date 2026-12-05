@@ -5,24 +5,35 @@
 //! back wheel rot/s on the merceves wheel keys, the steering angle in degrees, and every field as
 //! JSON on `cev/teleop_board/telemetry`.
 //!
-//! Nothing is sent until the first command arrives: any message engages the board's clutches.
-//! If commands then stop for `COMMAND_TIMEOUT`, it sends failsafe requests instead, and the board
-//! ramps the throttle down and brakes if the car may be moving. If this node stops, the board's
-//! own 500 ms link timeout does the same.
+//! Steering: the board works in steering-sensor volts from straight ahead (+ = left), not angles.
+//! This node converts with one ratio, `--steer-volts-per-rad` (default
+//! `STEER_VOLTS_PER_RAD_DEFAULT`, not yet measured: see there), both ways.
 //!
-//! The node only drives the board in vehicle mode, the one with every safety check on. If the
-//! board reports bench or calibration mode (left there by the Pi's bench tools), it sends failsafe
-//! requests instead of drive commands and asks the board to reboot into vehicle mode, which the
-//! board does once the car is stopped. If the port is open but no telemetry of this protocol
-//! arrives, it says the board probably needs flashing (`just flash teleop_board`).
+//! What it sends, in order of precedence:
+//! - nothing until telemetry from the last `MODE_MAX_AGE` shows the board in vehicle mode, the
+//!   only one with every safety check on. In bench or calibration mode (left there by the Pi's
+//!   bench tools) it asks the board to reboot into vehicle mode, which the board does once it is
+//!   stopped with the brake released;
+//! - nothing after the board restarted (its clutches released after this node saw them engaged:
+//!   a reset, power loss, or a mode switch, including one this node asked for), because the next command engages them and the board
+//!   takes wherever the wheels point as straight ahead. It waits for someone to straighten the
+//!   wheels and publish anything on `cev/teleop_board/arm`, then for a stop command;
+//! - nothing until the first command arrives (any message engages the clutches);
+//! - failsafe requests once commands have stopped for `COMMAND_TIMEOUT`: the board ramps the
+//!   throttle down and brakes if the car may be moving. If this node stops, the board's own 500 ms
+//!   link timeout does the same;
+//! - otherwise drive commands.
+//!
+//! If the port is open but no telemetry of this protocol arrives, it says the board probably needs
+//! flashing (`just flash teleop_board`).
 //!
 //! Runs on any Linux (Jetson, Pi) or other host that has the board's USB serial port. On Linux,
 //! building needs pkg-config and libudev (`apt install pkg-config libudev-dev`, as for
 //! auto/teleop), and the user needs the port: `sudo usermod -aG dialout $USER`, then log in again.
 //!
-//! usage: teleop_board [--dry-run] [serial port]
-//! Without a port it looks for the board by its USB name ("CEV Teleop Board"), then for the only
-//! Raspberry Pi USB device (older firmware); if that is ambiguous, name the port, e.g. on Linux
+//! usage: teleop_board [--dry-run] [--steer-volts-per-rad V] [serial port]
+//! Without a port it uses the USB device named "CEV Teleop Board" (the merceves board is a Pico
+//! too, named "Pico"). On Linux its port is also
 //! /dev/serial/by-id/usb-Raspberry_Pi_CEV_Teleop_Board_<serial>-if00.
 //! --dry-run prints the commands instead of sending them.
 
@@ -36,16 +47,25 @@ use serde::{Deserialize, Serialize};
 use serialport::{SerialPort, SerialPortInfo, SerialPortType};
 
 const ACKERMANN_KEY: &str = "cev/commands/control";
-// The merceves node's keys: rot/s despite the rpm suffix, as JSON numbers.
+const ARM_KEY: &str = "cev/teleop_board/arm";
+// The merceves node's keys: rot/s despite the rpm suffix, as JSON numbers; degrees, + = left.
 const RIGHT_WHEEL_KEY: &str = "cev/sensors/wheels/right_rpm";
 const LEFT_WHEEL_KEY: &str = "cev/sensors/wheels/left_rpm";
 const STEERING_ANGLE_KEY: &str = "cev/sensors/steering/steering_angle";
 const TELEMETRY_KEY: &str = "cev/teleop_board/telemetry";
 
+/// Steering-sensor volts per radian of road-wheel angle. NOT MEASURED: this is what the board's
+/// old "degrees" amounted to (0.006715 V per sensor degree, taken as one road-wheel degree), so
+/// behaviour is unchanged from before. Measure it: command a few voltages, measure the road-wheel
+/// angle, and pass the slope with --steer-volts-per-rad (or change this).
+const STEER_VOLTS_PER_RAD_DEFAULT: f32 = 0.006_715 * (180.0 / std::f32::consts::PI);
+
 const SEND_PERIOD: Duration = Duration::from_millis(20); // 50 Hz, well inside the board's 500 ms
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(300);
 // Telemetry comes at 20 Hz; older than this, the brake decision treats the speed as unknown.
 const TELEMETRY_MAX_AGE: Duration = Duration::from_millis(250);
+// Older than this, the board's mode counts as unknown, and nothing is sent.
+const MODE_MAX_AGE: Duration = Duration::from_secs(1);
 const REOPEN_PERIOD: Duration = Duration::from_secs(1);
 const MAX_FRAME_LEN: usize = 64; // longer runs without a 0x00 are garbage
 const RASPBERRY_PI_USB_VID: u16 = 0x2E8A;
@@ -69,8 +89,12 @@ struct AckermannCommand {
 struct TelemetryMessage<'a> {
     #[serde(flatten)]
     board: &'a protocol::Telemetry,
+    /// Road-wheel angle from `steering_v`, degrees, + = left.
+    steering_deg: f32,
     /// The brake this node is asking for.
     brake_command: bool,
+    /// Waiting for an arm message after the board restarted.
+    held: bool,
 }
 
 /// What to send on this tick.
@@ -79,7 +103,8 @@ enum Output {
     Nothing,
     Failsafe,
     Drive {
-        steering_deg: f32,
+        /// Steering-sensor volts from straight ahead, + = left.
+        steering_v: f32,
         speed_mps: f32,
         brake: f32,
     },
@@ -90,6 +115,7 @@ fn output(
     now: Instant,
     brake: &mut brake::BrakeDecision,
     measured_mps: Option<f32>,
+    volts_per_rad: f32,
 ) -> Output {
     let Some((command, received)) = command else {
         return Output::Nothing;
@@ -100,9 +126,70 @@ fn output(
     let requested = command.speed as f32;
     let braking = brake.update(now, requested, measured_mps);
     Output::Drive {
-        steering_deg: (command.steering_angle as f32).to_degrees(),
+        steering_v: command.steering_angle as f32 * volts_per_rad,
         speed_mps: if braking { 0.0 } else { requested.max(0.0) },
         brake: if braking { 1.0 } else { 0.0 },
+    }
+}
+
+/// Whether anything may go to the board, from its latest telemetry.
+#[derive(Debug, Default)]
+struct Gate {
+    /// Clutches seen engaged since this node started.
+    ever_engaged: bool,
+    /// The clutches released after that: the board restarted. Send nothing until armed.
+    held: bool,
+    /// An arm message arrived while held.
+    armed: bool,
+}
+
+impl Gate {
+    /// Feed each telemetry frame. Returns true when it has just found the board restarted.
+    fn on_telemetry(&mut self, telemetry: &protocol::Telemetry) -> bool {
+        let engaged = telemetry.status & protocol::status::CLUTCHES_ENGAGED != 0;
+        if engaged {
+            self.ever_engaged = true;
+            self.held = false;
+            self.armed = false;
+            false
+        } else if self.ever_engaged && !self.held {
+            self.held = true;
+            self.armed = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn arm(&mut self) {
+        self.armed = self.held;
+    }
+
+    /// Hold from now on, until armed: called when asking the board to change mode, since it
+    /// comes back with its clutches released and the wheels wherever the bench work left them.
+    fn hold(&mut self) {
+        if !self.held {
+            self.armed = false;
+        }
+        self.held = true;
+    }
+
+    /// What may actually be sent. `board` is the latest telemetry with its age.
+    fn allow(&self, out: Output, board: Option<(&protocol::Telemetry, Duration)>) -> Output {
+        let vehicle_mode = board.is_some_and(|(telemetry, age)| {
+            age <= MODE_MAX_AGE && telemetry.mode == protocol::MODE_VEHICLE
+        });
+        if !vehicle_mode {
+            return Output::Nothing;
+        }
+        if self.held {
+            // once armed, the first message engages the clutches; make it a stop
+            let stopping = matches!(out, Output::Drive { speed_mps, .. } if speed_mps <= brake::STOP_SPEED_MPS);
+            if !(self.armed && stopping) {
+                return Output::Nothing;
+            }
+        }
+        out
     }
 }
 
@@ -110,37 +197,29 @@ fn is_board_product(product: Option<&str>) -> bool {
     product.is_some_and(|name| name.replace('_', " ").to_lowercase() == BOARD_USB_PRODUCT)
 }
 
-/// The board's port: the one device named like the board, else the only Raspberry Pi USB device
-/// (firmware from before the name; the merceves board is one too). Err says why there's none.
+/// The board's port: the one USB device named like the board. Err says why there's none.
 fn pick_port(ports: &[SerialPortInfo]) -> Result<String, String> {
-    let usb = |p: &&SerialPortInfo| match &p.port_type {
-        SerialPortType::UsbPort(usb) if usb.vid == RASPBERRY_PI_USB_VID => Some(usb.clone()),
-        _ => None,
-    };
     let named: Vec<_> = ports
         .iter()
-        .filter(|p| usb(p).is_some_and(|u| is_board_product(u.product.as_deref())))
+        .filter(|p| {
+            matches!(&p.port_type, SerialPortType::UsbPort(usb)
+                if usb.vid == RASPBERRY_PI_USB_VID && is_board_product(usb.product.as_deref()))
+        })
         .collect();
-    let pis: Vec<_> = ports.iter().filter(|p| usb(p).is_some()).collect();
-    let list = |found: &[&SerialPortInfo]| {
-        found
-            .iter()
-            .map(|p| p.port_name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    match (named.as_slice(), pis.as_slice()) {
-        ([port], _) => Ok(port.port_name.clone()),
-        ([], [port]) => Ok(port.port_name.clone()),
-        ([], []) => Err("no teleop board found".into()),
-        ([], _) => Err(format!(
-            "several Raspberry Pi USB devices ({}) and none named like the teleop board; \
-             flash it with this repo's firmware, or pass its port",
-            list(&pis)
-        )),
+    match named.as_slice() {
+        [port] => Ok(port.port_name.clone()),
+        [] => Err(
+            "no teleop board found (a USB device named \"CEV Teleop Board\"; older firmware \
+             isn't named: flash it, or pass the port)"
+                .into(),
+        ),
         _ => Err(format!(
             "several teleop boards ({}); pass the port",
-            list(&named)
+            named
+                .iter()
+                .map(|p| p.port_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
     }
 }
@@ -148,16 +227,6 @@ fn pick_port(ports: &[SerialPortInfo]) -> Result<String, String> {
 fn find_port() -> Option<String> {
     let ports = serialport::available_ports().ok()?;
     pick_port(&ports).map_err(|why| eprintln!("{why}")).ok()
-}
-
-/// What may actually go to the board: drive commands only in vehicle mode. In any other mode
-/// (an unknown one included) a drive becomes a failsafe request, which brakes if the car is
-/// moving, so the board can stop and accept the switch back to vehicle mode.
-fn guard_mode(out: Output, board_mode: Option<u8>) -> Output {
-    match (out, board_mode) {
-        (Output::Drive { .. }, Some(mode)) if mode != protocol::MODE_VEHICLE => Output::Failsafe,
-        (out, _) => out,
-    }
 }
 
 fn open_port(path: &str) -> Option<Box<dyn SerialPort>> {
@@ -213,23 +282,51 @@ async fn put_json(publisher: &zenoh::pubsub::Publisher<'_>, json: String) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut dry_run = false;
-    let mut port_arg = None;
-    for arg in std::env::args().skip(1) {
-        if arg == "--dry-run" {
-            dry_run = true;
-        } else {
-            port_arg = Some(arg);
+struct Args {
+    dry_run: bool,
+    port: Option<String>,
+    volts_per_rad: f32,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut parsed = Args {
+        dry_run: false,
+        port: None,
+        volts_per_rad: STEER_VOLTS_PER_RAD_DEFAULT,
+    };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dry-run" => parsed.dry_run = true,
+            "--steer-volts-per-rad" => {
+                let value = args.next().ok_or("--steer-volts-per-rad needs a value")?;
+                parsed.volts_per_rad = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v != 0.0)
+                    .ok_or(format!("bad --steer-volts-per-rad {value}"))?;
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
+            _ => parsed.port = Some(arg),
         }
     }
+    Ok(parsed)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let args = parse_args(std::env::args().skip(1)).map_err(|e| {
+        eprintln!("{e}\nusage: teleop_board [--dry-run] [--steer-volts-per-rad V] [serial port]");
+        e
+    })?;
+    let volts_per_rad = args.volts_per_rad;
 
     let mut port: Option<Box<dyn SerialPort>> = None;
     let mut last_open_attempt: Option<Instant> = None;
     let mut rx = Vec::new();
     let mut command: Option<(AckermannCommand, Instant)> = None;
     let mut brake = brake::BrakeDecision::default();
+    let mut gate = Gate::default();
     let mut latest: Option<(protocol::Telemetry, Instant)> = None;
     // per open port: when it opened, whether valid telemetry has come, whether we've warned
     let mut opened_at = Instant::now();
@@ -240,6 +337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let session = zenoh::open(zenoh::Config::default()).await?;
     let ack_sub = session.declare_subscriber(ACKERMANN_KEY).await?;
+    let arm_sub = session.declare_subscriber(ARM_KEY).await?;
     let right_wheel_pub = session.declare_publisher(RIGHT_WHEEL_KEY).await?;
     let left_wheel_pub = session.declare_publisher(LEFT_WHEEL_KEY).await?;
     let steering_pub = session.declare_publisher(STEERING_ANGLE_KEY).await?;
@@ -263,15 +361,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
 
+            result = arm_sub.recv_async() => {
+                if result.is_err() {
+                    eprintln!("arm subscription closed");
+                    break;
+                }
+                if gate.held {
+                    gate.arm();
+                    eprintln!("\narmed: driving again from the next stop command");
+                }
+            }
+
             _ = tick.tick() => {
                 let now = Instant::now();
                 let measured = latest
                     .as_ref()
                     .filter(|(_, at)| now.duration_since(*at) <= TELEMETRY_MAX_AGE)
                     .map(|(telemetry, _)| telemetry.speed_mps);
-                let out = output(command, now, &mut brake, measured);
+                let out = output(command, now, &mut brake, measured, volts_per_rad);
 
-                if dry_run {
+                if args.dry_run {
                     if out != Output::Nothing {
                         println!("{out:?}");
                     }
@@ -281,39 +390,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 if port.is_none() && last_open_attempt.is_none_or(|t| t.elapsed() >= REOPEN_PERIOD) {
                     last_open_attempt = Some(now);
                     rx.clear();
-                    match port_arg.clone().or_else(find_port) {
-                        Some(path) => {
-                            port = open_port(&path);
-                            opened_at = now;
-                            telemetry_seen = false;
-                            warned_no_telemetry = false;
-                            // the mode is the board's; a reopened board (maybe rebooted) says it anew
-                            latest = None;
-                        }
-                        None if port_arg.is_none() => eprintln!("no teleop board found"),
-                        None => {}
+                    if let Some(path) = args.port.clone().or_else(find_port) {
+                        port = open_port(&path);
+                        opened_at = now;
+                        telemetry_seen = false;
+                        warned_no_telemetry = false;
+                        // the mode is the board's; a reopened board (maybe rebooted) says it anew
+                        latest = None;
                     }
                 }
                 let Some(p) = port.as_mut() else { continue };
 
-                let board_mode = latest.as_ref().map(|(telemetry, _)| telemetry.mode);
-                if board_mode.is_some_and(|mode| mode != protocol::MODE_VEHICLE)
+                let board = latest.as_ref().map(|(telemetry, at)| (telemetry, now.duration_since(*at)));
+                let wrong_mode = board.is_some_and(|(telemetry, age)| {
+                    age <= MODE_MAX_AGE && telemetry.mode != protocol::MODE_VEHICLE
+                });
+                if wrong_mode
                     && last_mode_request.is_none_or(|t| now.duration_since(t) >= MODE_REQUEST_PERIOD)
                 {
                     last_mode_request = Some(now);
+                    gate.hold();
                     if let Err(e) = p.write_all(&protocol::encode_mode(protocol::MODE_VEHICLE)) {
                         eprintln!("\nwrite failed, reopening: {e}");
                         port = None;
                         continue;
                     }
                 }
-                let out = guard_mode(out, board_mode);
+                let out = gate.allow(out, board);
 
                 let frame = match out {
                     Output::Nothing => None,
                     Output::Failsafe => Some(protocol::encode_failsafe(protocol::FAILSAFE_COMMANDS_STALE)),
-                    Output::Drive { steering_deg, speed_mps, brake } => {
-                        Some(protocol::encode_drive(steering_deg, speed_mps, brake))
+                    Output::Drive { steering_v, speed_mps, brake } => {
+                        Some(protocol::encode_drive(steering_v, speed_mps, brake))
                     }
                 };
                 if let Some(frame) = frame
@@ -329,28 +438,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         telemetry_seen = true;
                         if telemetry.mode != protocol::MODE_VEHICLE && warned_mode != Some(telemetry.mode) {
                             eprintln!(
-                                "\nthe board is in {} mode: not driving; asking it to reboot into vehicle mode once stopped",
+                                "\nthe board is in {} mode: not driving; asking it to reboot into vehicle mode \
+                                 once stopped with the brake released",
                                 protocol::mode_name(telemetry.mode)
                             );
                         } else if telemetry.mode == protocol::MODE_VEHICLE && warned_mode.is_some_and(|m| m != protocol::MODE_VEHICLE) {
                             eprintln!("\nthe board is back in vehicle mode");
                         }
                         warned_mode = Some(telemetry.mode);
+                        if gate.on_telemetry(&telemetry) {
+                            eprintln!(
+                                "\nthe board restarted (its clutches released): not driving. The next command \
+                                 takes the wheels as straight ahead, so straighten them, then publish anything \
+                                 on {ARM_KEY}; it drives again from the next stop command"
+                            );
+                        }
+                        let steering_deg = (telemetry.steering_v / volts_per_rad).to_degrees();
                         put_json(&right_wheel_pub, telemetry.wheel_rps[WHEEL_BR].to_string()).await;
                         put_json(&left_wheel_pub, telemetry.wheel_rps[WHEEL_BL].to_string()).await;
                         if telemetry.status & protocol::status::STEER_SENSOR_OK != 0 {
-                            put_json(&steering_pub, telemetry.steering_deg.to_string()).await;
+                            put_json(&steering_pub, steering_deg.to_string()).await;
                         }
-                        let message = TelemetryMessage { board: &telemetry, brake_command: brake.is_on() };
+                        let message = TelemetryMessage {
+                            board: &telemetry,
+                            steering_deg,
+                            brake_command: brake.is_on(),
+                            held: gate.held,
+                        };
                         put_json(&telemetry_pub, serde_json::to_string(&message)?).await;
 
                         let faults = telemetry.status & protocol::status::FAULTS;
                         // one line, rewritten in place
                         eprint!(
-                            "\r{:>8}  speed {:5.2} m/s  steering {:6.1} deg  brake {:4.2} (cmd {})  throttle {:4.2}  status {:#06x}{}  ",
-                            match out { Output::Failsafe => "FAILSAFE", Output::Nothing => "idle", _ => "drive" },
+                            "\r{:>8}  speed {:5.2} m/s  steering {:+6.3} V ({:+5.1} deg)  brake {:4.2} (cmd {})  throttle {:4.2}  status {:#06x}{}  ",
+                            match out {
+                                Output::Failsafe => "FAILSAFE",
+                                Output::Nothing if gate.held => "HELD",
+                                Output::Nothing => "idle",
+                                _ => "drive",
+                            },
                             telemetry.speed_mps,
-                            telemetry.steering_deg,
+                            telemetry.steering_v,
+                            steering_deg,
                             telemetry.brake,
                             if brake.is_on() { "on" } else { "off" },
                             telemetry.throttle,
@@ -384,6 +513,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 mod tests {
     use super::*;
 
+    const VPR: f32 = STEER_VOLTS_PER_RAD_DEFAULT;
+
     fn command(
         steering_angle: f64,
         speed: f64,
@@ -398,29 +529,64 @@ mod tests {
         ))
     }
 
+    fn telemetry(mode: u8, clutches_engaged: bool) -> protocol::Telemetry {
+        protocol::Telemetry {
+            steering_v: 0.0,
+            brake: 0.0,
+            wheel_rps: [0.0; 4],
+            speed_mps: 0.0,
+            throttle: 0.0,
+            status: if clutches_engaged {
+                protocol::status::CLUTCHES_ENGAGED
+            } else {
+                0
+            },
+            steering_sensor_v: 1.2,
+            brake_sensor_v: 0.3,
+            brake_steps: 0,
+            mode,
+        }
+    }
+
+    fn drive(speed_mps: f32) -> Output {
+        Output::Drive {
+            steering_v: 0.1,
+            speed_mps,
+            brake: 0.0,
+        }
+    }
+
+    const FRESH: Duration = Duration::from_millis(50);
+
     #[test]
     fn sends_nothing_before_the_first_command() {
         let mut brake = brake::BrakeDecision::default();
         assert_eq!(
-            output(None, Instant::now(), &mut brake, Some(0.0)),
+            output(None, Instant::now(), &mut brake, Some(0.0), VPR),
             Output::Nothing
         );
     }
 
     #[test]
-    fn converts_radians_and_passes_speed() {
+    fn converts_radians_to_sensor_volts_and_passes_speed() {
         let t = Instant::now();
         let mut brake = brake::BrakeDecision::default();
         let Output::Drive {
-            steering_deg,
+            steering_v,
             speed_mps,
             brake: b,
-        } = output(command(0.1, 2.0, t), t, &mut brake, Some(2.0))
+        } = output(command(0.1, 2.0, t), t, &mut brake, Some(2.0), 0.5)
         else {
             panic!("expected a drive command");
         };
-        assert!((steering_deg - 5.729_578).abs() < 1e-3);
+        assert!((steering_v - 0.05).abs() < 1e-6);
         assert_eq!((speed_mps, b), (2.0, 0.0));
+    }
+
+    #[test]
+    fn default_ratio_keeps_the_old_mapping() {
+        // the board's old "degrees" were 0.006715 V each, and radians went to them 1:1
+        assert!((0.1f32.to_degrees() * 0.006_715 - 0.1 * VPR).abs() < 1e-6);
     }
 
     #[test]
@@ -428,9 +594,9 @@ mod tests {
         let t = Instant::now();
         let mut brake = brake::BrakeDecision::default();
         assert_eq!(
-            output(command(0.0, 0.0, t), t, &mut brake, Some(3.0)),
+            output(command(0.0, 0.0, t), t, &mut brake, Some(3.0), VPR),
             Output::Drive {
-                steering_deg: 0.0,
+                steering_v: 0.0,
                 speed_mps: 0.0,
                 brake: 1.0
             }
@@ -441,18 +607,116 @@ mod tests {
     fn stale_commands_become_failsafe_requests() {
         let t = Instant::now();
         let mut brake = brake::BrakeDecision::default();
-        assert!(matches!(
-            output(command(0.0, 1.0, t), t + COMMAND_TIMEOUT, &mut brake, None),
-            Output::Drive { .. }
-        ));
+        assert_ne!(
+            output(
+                command(0.0, 1.0, t),
+                t + COMMAND_TIMEOUT,
+                &mut brake,
+                None,
+                VPR
+            ),
+            Output::Failsafe
+        );
         assert_eq!(
             output(
                 command(0.0, 1.0, t),
                 t + COMMAND_TIMEOUT + Duration::from_millis(1),
                 &mut brake,
-                None
+                None,
+                VPR
             ),
             Output::Failsafe
+        );
+    }
+
+    #[test]
+    fn sends_nothing_until_fresh_telemetry_shows_vehicle_mode() {
+        let gate = Gate::default();
+        let vehicle = telemetry(protocol::MODE_VEHICLE, true);
+        let bench = telemetry(1, true);
+        // no telemetry yet (just opened, or firmware that doesn't speak this protocol)
+        assert_eq!(gate.allow(drive(1.0), None), Output::Nothing);
+        assert_eq!(gate.allow(Output::Failsafe, None), Output::Nothing);
+        // stale telemetry: the mode may have changed
+        let stale = MODE_MAX_AGE + Duration::from_millis(1);
+        assert_eq!(
+            gate.allow(drive(1.0), Some((&vehicle, stale))),
+            Output::Nothing
+        );
+        // bench or an unknown mode
+        assert_eq!(
+            gate.allow(drive(1.0), Some((&bench, FRESH))),
+            Output::Nothing
+        );
+        assert_eq!(
+            gate.allow(drive(1.0), Some((&telemetry(7, true), FRESH))),
+            Output::Nothing
+        );
+        // fresh and vehicle mode
+        assert_eq!(gate.allow(drive(1.0), Some((&vehicle, FRESH))), drive(1.0));
+        assert_eq!(
+            gate.allow(Output::Failsafe, Some((&vehicle, FRESH))),
+            Output::Failsafe
+        );
+    }
+
+    #[test]
+    fn first_engage_needs_no_arming() {
+        let mut gate = Gate::default();
+        let released = telemetry(protocol::MODE_VEHICLE, false);
+        assert!(!gate.on_telemetry(&released));
+        assert_eq!(gate.allow(drive(1.0), Some((&released, FRESH))), drive(1.0));
+    }
+
+    #[test]
+    fn a_board_restart_holds_until_armed_and_stopping() {
+        let mut gate = Gate::default();
+        let engaged = telemetry(protocol::MODE_VEHICLE, true);
+        let released = telemetry(protocol::MODE_VEHICLE, false);
+        assert!(!gate.on_telemetry(&engaged));
+        // the clutches drop: the board restarted
+        assert!(gate.on_telemetry(&released));
+        assert!(!gate.on_telemetry(&released)); // reported once
+        let board = Some((&released, FRESH));
+        assert_eq!(gate.allow(drive(1.0), board), Output::Nothing);
+        assert_eq!(gate.allow(drive(0.0), board), Output::Nothing);
+        assert_eq!(gate.allow(Output::Failsafe, board), Output::Nothing);
+        gate.arm();
+        // armed, but still asked to move: wait for a stop
+        assert_eq!(gate.allow(drive(1.0), board), Output::Nothing);
+        assert_eq!(gate.allow(Output::Failsafe, board), Output::Nothing);
+        assert_eq!(gate.allow(drive(0.0), board), drive(0.0));
+        // that engaged the clutches: free again
+        assert!(!gate.on_telemetry(&engaged));
+        assert!(!gate.held);
+        assert_eq!(gate.allow(drive(1.0), Some((&engaged, FRESH))), drive(1.0));
+    }
+
+    #[test]
+    fn asking_for_vehicle_mode_holds_until_armed() {
+        let mut gate = Gate::default();
+        gate.on_telemetry(&telemetry(1, false)); // bench mode, clutches never engaged
+        gate.hold();
+        let back = telemetry(protocol::MODE_VEHICLE, false);
+        assert!(!gate.on_telemetry(&back));
+        assert_eq!(
+            gate.allow(drive(0.0), Some((&back, FRESH))),
+            Output::Nothing
+        );
+        gate.arm();
+        assert_eq!(gate.allow(drive(0.0), Some((&back, FRESH))), drive(0.0));
+    }
+
+    #[test]
+    fn arming_before_a_restart_does_nothing() {
+        let mut gate = Gate::default();
+        gate.arm();
+        gate.on_telemetry(&telemetry(protocol::MODE_VEHICLE, true));
+        let released = telemetry(protocol::MODE_VEHICLE, false);
+        gate.on_telemetry(&released);
+        assert_eq!(
+            gate.allow(drive(0.0), Some((&released, FRESH))),
+            Output::Nothing
         );
     }
 
@@ -484,34 +748,43 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_the_only_pico() {
+    fn never_takes_an_unnamed_pico() {
+        // the merceves board alone must not be mistaken for the teleop board
         let ports = [usb_port("/dev/ttyACM0", RASPBERRY_PI_USB_VID, Some("Pico"))];
-        assert_eq!(pick_port(&ports), Ok("/dev/ttyACM0".into()));
+        assert!(pick_port(&ports).is_err());
         assert!(pick_port(&[]).is_err());
     }
 
     #[test]
-    fn several_unnamed_picos_are_ambiguous() {
+    fn several_boards_are_ambiguous() {
         let ports = [
-            usb_port("/dev/ttyACM0", RASPBERRY_PI_USB_VID, Some("Pico")),
-            usb_port("/dev/ttyACM1", RASPBERRY_PI_USB_VID, None),
+            usb_port(
+                "/dev/ttyACM0",
+                RASPBERRY_PI_USB_VID,
+                Some("CEV Teleop Board"),
+            ),
+            usb_port(
+                "/dev/ttyACM1",
+                RASPBERRY_PI_USB_VID,
+                Some("CEV Teleop Board"),
+            ),
         ];
         assert!(pick_port(&ports).is_err());
     }
 
     #[test]
-    fn drives_only_in_vehicle_mode() {
-        let drive = || Output::Drive {
-            steering_deg: 1.0,
-            speed_mps: 1.0,
-            brake: 0.0,
-        };
-        assert_eq!(guard_mode(drive(), None), drive());
-        assert_eq!(guard_mode(drive(), Some(protocol::MODE_VEHICLE)), drive());
-        assert_eq!(guard_mode(drive(), Some(1)), Output::Failsafe);
-        assert_eq!(guard_mode(drive(), Some(7)), Output::Failsafe);
-        // nothing before the first command stays nothing, so the clutches stay released
-        assert_eq!(guard_mode(Output::Nothing, Some(1)), Output::Nothing);
-        assert_eq!(guard_mode(Output::Failsafe, Some(2)), Output::Failsafe);
+    fn parses_arguments() {
+        let args = |list: &[&str]| parse_args(list.iter().map(|s| s.to_string()));
+        let parsed = args(&["--steer-volts-per-rad", "0.5", "/dev/ttyACM3"]).unwrap();
+        assert_eq!(
+            (parsed.volts_per_rad, parsed.port.as_deref()),
+            (0.5, Some("/dev/ttyACM3"))
+        );
+        assert_eq!(args(&[]).unwrap().volts_per_rad, VPR);
+        assert!(args(&["--dry-run"]).unwrap().dry_run);
+        assert!(args(&["--steer-volts-per-rad"]).is_err());
+        assert!(args(&["--steer-volts-per-rad", "0"]).is_err());
+        assert!(args(&["--steer-volts-per-rad", "nan"]).is_err());
+        assert!(args(&["--bogus"]).is_err());
     }
 }

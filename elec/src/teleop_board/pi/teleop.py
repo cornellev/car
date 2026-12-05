@@ -16,9 +16,9 @@ import sys
 import time
 
 import protocol
-from controls import (BRAKE_CUTS_THROTTLE_PERCENT, MAX_BRAKE_PERCENT, STEER_TRIM_STEP_DEG,
+from controls import (BRAKE_CUTS_THROTTLE_PERCENT, MAX_BRAKE_PERCENT, STEER_TRIM_STEP_V,
                       Command, ControlMapper, RumbleCues)
-from link import MIN_SEND_HZ, VehicleLink, find_port
+from link import MIN_SEND_HZ, VehicleLink, default_port
 from telemetry import telemetry_dict
 
 # If telemetry stops for this long the speed target is forced to zero (and the
@@ -28,14 +28,14 @@ TELEMETRY_LOST_S = 1.0
 GAMEPAD_HELP = [
     "Right trigger: throttle   Left stick: steer   Left trigger: brake (overrides throttle)",
     "Start: arm (throttle released)   B/Circle: disarm   D-pad up/down: speed limit",
-    f"D-pad left/right: steering trim ({STEER_TRIM_STEP_DEG:g} deg per press)",
+    f"D-pad left/right: steering trim ({STEER_TRIM_STEP_V:g} V per press)",
     "Back/Share: toggle clutches (bench mode)   Keyboard: SPACE disarm   Q quit",
     "Bench mode: right stick up/down runs the brake motor toward applied/released",
 ]
 KEYBOARD_HELP = [
     "Up/W faster  Down/S slower  Left/A Right/D steer  C center",
     "B brake +10%  V brake -10%  SPACE stop (speed 0, full brake)  Q quit",
-    f"[ ] steering trim left/right ({STEER_TRIM_STEP_DEG:g} deg)   K toggle clutches (bench mode)",
+    f"[ ] steering trim left/right ({STEER_TRIM_STEP_V:g} V)   K toggle clutches (bench mode)",
 ]
 
 
@@ -64,7 +64,7 @@ def format_telemetry(t: protocol.Telemetry) -> list[str]:
         return text + ("   AT TRAVEL LIMIT" if at_limit else "")
 
     lines = [
-        f"steering  {t.steering_deg:+7.2f} deg   "
+        f"steering  {t.steering_v:+7.3f} V     "
         f"{sensor(t.steering_volts, t.steer_sensor_ok, 'steering', t.steer_at_limit, t.steer_calibrated)}",
         f"brake     {t.brake_percent:7.2f} %     "
         f"{sensor(t.brake_volts, t.brake_sensor_ok, 'brake', t.brake_at_limit, t.brake_calibrated)}",
@@ -163,17 +163,17 @@ class KeyboardInput:
         if key in (ord("k"), ord("K")):
             self.clutches_engaged = not self.clutches_engaged
         elif key == ord("["):
-            trim = self.steer_sign * STEER_TRIM_STEP_DEG
+            trim = self.steer_sign * STEER_TRIM_STEP_V
         elif key == ord("]"):
-            trim = -self.steer_sign * STEER_TRIM_STEP_DEG
+            trim = -self.steer_sign * STEER_TRIM_STEP_V
         elif key in (curses.KEY_UP, ord("w"), ord("W")):
             self.speed += args.speed_step
         elif key in (curses.KEY_DOWN, ord("s"), ord("S")):
             self.speed -= args.speed_step
         elif key in (curses.KEY_LEFT, ord("a"), ord("A")):
-            self.steering += self.steer_sign * args.steer_step
+            self.steering += self.steer_sign * args.steer_step_v
         elif key in (curses.KEY_RIGHT, ord("d"), ord("D")):
-            self.steering -= self.steer_sign * args.steer_step
+            self.steering -= self.steer_sign * args.steer_step_v
         elif key in (ord("c"), ord("C")):
             self.steering = 0.0
         elif key in (ord("b"), ord("B")):
@@ -184,13 +184,13 @@ class KeyboardInput:
             self.speed = 0.0
             self.brake = MAX_BRAKE_PERCENT
         self.speed = max(0.0, min(args.max_speed, self.speed))
-        self.steering = max(-args.max_steer, min(args.max_steer, self.steering))
+        self.steering = max(-args.max_steer_v, min(args.max_steer_v, self.steering))
         self.brake = max(0.0, min(MAX_BRAKE_PERCENT, self.brake))
         hold = ""
         if self.brake > BRAKE_CUTS_THROTTLE_PERCENT:
             self.speed = 0.0
             hold = f"brake above {BRAKE_CUTS_THROTTLE_PERCENT:g}%"
-        return Command(self.steering, self.speed, self.brake, trim_deg=trim,
+        return Command(self.steering, self.speed, self.brake, trim_v=trim,
                        throttle_hold=hold)
 
     def stop(self) -> None:
@@ -206,7 +206,7 @@ class KeyboardInput:
 class GamepadInput:
     def __init__(self, args: argparse.Namespace, pad) -> None:
         self.pad = pad
-        self.mapper = ControlMapper(args.max_speed, args.max_steer, args.speed_step,
+        self.mapper = ControlMapper(args.max_speed, args.max_steer_v, args.speed_step,
                                     args.invert_steering)
         self.cues = RumbleCues()
 
@@ -272,7 +272,7 @@ def run_teleop(link: VehicleLink, args: argparse.Namespace, source) -> int:
             # Only bench mode (from telemetry) takes clutch requests and a
             # signed brake rate; never send them otherwise.
             bench = telemetry is not None and telemetry.bench_mode
-            steering, brake = command.steering_deg, command.brake_percent
+            steering, brake = command.steering_v, command.brake_percent
             speed = 0.0 if link_lost else command.speed_mph
             if bench:
                 brake = command.bench_brake_percent
@@ -288,17 +288,17 @@ def run_teleop(link: VehicleLink, args: argparse.Namespace, source) -> int:
             zeroed = telemetry is not None and telemetry.steer_calibrated
             if telemetry is not None and not zeroed:
                 trim_total = 0.0  # not zeroed yet (or re-zeroing): no trim to keep
-            elif command.trim_deg and zeroed and not link_lost:
-                link.send_steer_trim(command.trim_deg)
-                trim_total = max(-protocol.STEER_TRIM_MAX_DEG,
-                                 min(protocol.STEER_TRIM_MAX_DEG, trim_total + command.trim_deg))
+            elif command.trim_v and zeroed and not link_lost:
+                link.send_steer_trim(command.trim_v)
+                trim_total = max(-protocol.STEER_TRIM_MAX_V,
+                                 min(protocol.STEER_TRIM_MAX_V, trim_total + command.trim_v))
             source.feedback(telemetry is not None and not link_lost
                             and telemetry.command_active)
             if log is not None and telemetry is not None and telemetry is not last_logged:
                 last_logged = telemetry
                 log.write(json.dumps({
                     "time": time.time(),
-                    "sent": {"failsafe": command.failsafe, "steering_deg": steering,
+                    "sent": {"failsafe": command.failsafe, "steering_v": steering,
                              "speed_mph": speed, "brake": brake, "bench": bench},
                     **telemetry_dict(telemetry)}) + "\n")
                 log.flush()
@@ -315,7 +315,7 @@ def run_teleop(link: VehicleLink, args: argparse.Namespace, source) -> int:
                 put(row, "target    FAILSAFE (firmware cuts throttle, holds steering, "
                          "brakes if the vehicle may be moving)")
             else:
-                put(row, f"target    steering {steering:+6.2f} deg   "
+                put(row, f"target    steering {steering:+6.3f} V   "
                          f"speed {speed:5.2f} mph (max {args.max_speed:g})   "
                          + (f"brake motor {brake:+6.1f} % rate" if bench else f"brake {brake:5.1f} %")
                          + (f"   clutches {'ENGAGE' if source.clutches_engaged else 'RELEASE'}"
@@ -328,7 +328,7 @@ def run_teleop(link: VehicleLink, args: argparse.Namespace, source) -> int:
                      + ("HELD: " + "; ".join(reasons) if reasons else "not held"),
                 curses.A_BOLD if reasons else 0)
             row += 1
-            put(row, f"steering trim {trim_total:+.1f} deg "
+            put(row, f"steering trim {trim_total:+.4f} V "
                      f"({'left' if trim_total > 0 else 'right' if trim_total < 0 else 'none'}; "
                      "clears when the RP2040 resets)")
             row += 2
@@ -364,7 +364,7 @@ def run_teleop(link: VehicleLink, args: argparse.Namespace, source) -> int:
 
 def wait_for_straight_wheels(port: str) -> bool:
     """The firmware takes the steering reading just after the clutches engage
-    (on the first command) as 0 deg. If they are released, has the operator
+    (on the first command) as straight ahead (0 V). If they are released, has the operator
     point the wheels straight ahead first. False if cancelled."""
     telemetry = None
     with VehicleLink(port, send_commands=False) as link:
@@ -383,7 +383,7 @@ def wait_for_straight_wheels(port: str) -> bool:
     if telemetry is None or telemetry.clutches_engaged:
         return True
     print("The clutches are released. They engage on the first command,\n"
-          "and the steering reading at that moment becomes 0 deg (straight ahead).\n"
+          "and the steering reading at that moment becomes straight ahead (0 V).\n"
           "Point the wheels STRAIGHT AHEAD, then press Enter (Ctrl+C to quit).")
     try:
         input()
@@ -393,10 +393,12 @@ def wait_for_straight_wheels(port: str) -> bool:
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__,
+    # No abbreviations: the old degree flags (--max-steer, --steer-step) must
+    # not pass as the volt ones.
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--port", help="serial device (default: auto-detect RP2040, "
-                                       "else /dev/ttyACM0)")
+    parser.add_argument("--port", help="serial device (default: auto-detect the teleop "
+                                       "board, else /dev/ttyACM0)")
     parser.add_argument("--input", choices=("gamepad", "keyboard"), default="gamepad")
     parser.add_argument("--gamepad", help="evdev device, e.g. /dev/input/event3, or on "
                                           "Windows an XInput slot 0-3 "
@@ -413,21 +415,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--max-speed", type=float, default=10.0,
                         help="operator speed ceiling in mph "
                              f"(firmware cap {protocol.SPEED_MAX_MPH:g}, default 10)")
-    parser.add_argument("--max-steer", type=float, default=protocol.STEER_ANGLE_MAX_DEG,
-                        help="steering limit in degrees (default "
-                             f"{protocol.STEER_ANGLE_MAX_DEG:.0f}, the +/-{protocol.STEER_LIMIT_V:g} V window)")
+    parser.add_argument("--max-steer-v", type=float, default=protocol.STEER_LIMIT_V,
+                        help="steering limit at full stick, in steering sensor volts from "
+                             "straight ahead (default and firmware cap "
+                             f"{protocol.STEER_LIMIT_V:g}, the whole window)")
     parser.add_argument("--speed-step", type=float, default=1.0,
                         help="mph per key press / D-pad press (default 1)")
-    parser.add_argument("--steer-step", type=float, default=2.0,
-                        help="keyboard degrees per key press (default 2)")
+    parser.add_argument("--steer-step-v", type=float, default=0.013,
+                        help="keyboard steering step per key press, in sensor volts "
+                             "(default 0.013)")
     parser.add_argument("--invert-steering", action="store_true",
                         help="swap left/right if the vehicle steers backwards")
     args = parser.parse_args(argv)
 
     args.max_speed = max(0.0, min(protocol.SPEED_MAX_MPH, args.max_speed))
-    args.max_steer = max(0.0, min(protocol.STEER_ANGLE_MAX_DEG, args.max_steer))
-    if args.port is None:
-        args.port = find_port() or "/dev/ttyACM0"
+    args.max_steer_v = max(0.0, min(protocol.STEER_LIMIT_V, args.max_steer_v))
     return args
 
 
@@ -446,6 +448,7 @@ def main(argv: list[str]) -> int:
         load_gamepad().probe(args.gamepad)
         return 0
     try:
+        args.port = default_port(args.port)
         if not args.monitor and not wait_for_straight_wheels(args.port):
             return 1
         with VehicleLink(args.port, send_hz=args.rate,

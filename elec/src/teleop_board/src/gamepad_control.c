@@ -49,8 +49,7 @@ static bool rumble_playing;
 static uint32_t last_command_us;
 static bool ever_connected;
 static bool armed;
-// Starts engaged, which is what the firmware does on the first command.
-static bool clutches_engaged = true;
+static bool connected_now;  // as of the last gamepad_control_update()
 static float speed_limit_mph = GAMEPAD_SPEED_LIMIT_START_MPH;
 static uint16_t previous_buttons;
 static bool cue_ready_state;
@@ -127,7 +126,8 @@ static void send_trim(float step_deg, uint32_t now_us) {
 
 // Holding Circle + Triangle for GAMEPAD_MODE_HOLD_US switches vehicle <-> bench mode
 // (calibration -> vehicle). Circle keeps it disarmed throughout. If the board accepts,
-// it reboots right away; if the car is moving it refuses, and the pad buzzes three times.
+// it reboots right away; if the car may be moving or the brake is holding it, it refuses,
+// and the pad buzzes three times.
 static void update_mode_switch(uint16_t buttons, uint32_t now_us) {
     if ((buttons & BTN_MODE_SWITCH) != BTN_MODE_SWITCH || armed) {
         mode_holding   = false;
@@ -141,7 +141,7 @@ static void update_mode_switch(uint16_t buttons, uint32_t now_us) {
     if (mode_hold_done || (uint32_t)(now_us - mode_hold_start_us) < GAMEPAD_MODE_HOLD_US) return;
     mode_hold_done     = true;
     const uint8_t mode = teleop_mode == MODE_VEHICLE ? MODE_BENCH : MODE_VEHICLE;
-    send_packet(PROTO_TYPE_MODE, &mode, 1u, now_us);  // returns only if refused
+    vehicle_request_mode(mode, MODE_SOURCE_PAD, now_us);  // returns only if refused
     RUMBLE_CUE(CUE_REFUSED);
 }
 
@@ -198,11 +198,17 @@ static void update_command(const gamepad_state_t* pad, uint32_t now_us) {
     const float brake =
         deadzone(fmaxf(0.0f, pad->brake), GAMEPAD_TRIGGER_DEADZONE) * MAX_BRAKE_PERCENT;
 
-    // Arming is refused unless the throttle trigger is released.
+    // Arming is refused unless the throttle trigger is released, and outside vehicle mode
+    // unless this pad asked for the mode: a board some host left in bench mode stays
+    // undrivable from a pad (three buzzes).
+    const bool mode_ok = teleop_mode == MODE_VEHICLE || teleop_mode_source == MODE_SOURCE_PAD;
     if (pad->buttons & BTN_DISARM) {
         armed = false;
     } else if ((pressed & BTN_ARM) && throttle <= GAMEPAD_TRIGGER_DEADZONE) {
-        armed = true;
+        if (mode_ok)
+            armed = true;
+        else
+            RUMBLE_CUE(CUE_REFUSED);
     }
     const float previous_limit = speed_limit_mph;
     if (pressed & BTN_LIMIT_UP) {
@@ -217,17 +223,20 @@ static void update_command(const gamepad_state_t* pad, uint32_t now_us) {
     // gives a negative X; D-pad left always trims left.
     const float steer_sign = GAMEPAD_INVERT_STEERING ? -1.0f : 1.0f;
     float trim             = 0.0f;
-    if (pressed & BTN_TRIM_LEFT) trim += steer_sign * GAMEPAD_STEER_TRIM_STEP_DEG;
-    if (pressed & BTN_TRIM_RIGHT) trim -= steer_sign * GAMEPAD_STEER_TRIM_STEP_DEG;
+    if (pressed & BTN_TRIM_LEFT) trim += steer_sign * GAMEPAD_STEER_TRIM_STEP_V;
+    if (pressed & BTN_TRIM_RIGHT) trim -= steer_sign * GAMEPAD_STEER_TRIM_STEP_V;
     if (trim != 0.0f) send_trim(trim, now_us);
+    // Toggles from what the clutches are doing now, so it's right in every mode
+    // (calibration starts released) and after the pad was swapped.
     if (pressed & BTN_CLUTCH) {
-        clutches_engaged     = !clutches_engaged;
-        const uint8_t engage = clutches_engaged ? 1u : 0u;
+        const bool engaged   = (vehicle_state()->status & VEHICLE_STATUS_CLUTCHES_ENGAGED) != 0u;
+        const uint8_t engage = engaged ? 0u : 1u;
         send_packet(PROTO_TYPE_CLUTCH, &engage, 1u, now_us);
     }
 
+    // Steering sensor volts from straight ahead, + = left, as on the wire.
     const float steering =
-        -steer_sign * deadzone(pad->steer, GAMEPAD_STICK_DEADZONE) * GAMEPAD_MAX_STEER_DEG;
+        -steer_sign * deadzone(pad->steer, GAMEPAD_STICK_DEADZONE) * GAMEPAD_MAX_STEER_V;
     // Right stick: brake motor rate, up toward applied.
     const float bench_brake =
         deadzone(pad->brake_stick, GAMEPAD_STICK_DEADZONE) * MAX_BRAKE_PERCENT;
@@ -246,7 +255,11 @@ void gamepad_control_init(void) {
 
 void gamepad_control_update(uint32_t now_us) {
     gamepad_task(now_us);
+    // The time again: tuh_task() stamps reports with a later time than now_us (which
+    // would read as 71 minutes old) and can block for 500 ms when a pad attaches.
+    now_us                    = hal_time_us();
     const gamepad_state_t pad = gamepad_state(now_us);
+    connected_now             = pad.connected;
     if ((uint32_t)(now_us - last_command_us) >= GAMEPAD_COMMAND_PERIOD_US) {
         last_command_us = now_us;
         update_command(&pad, now_us);
@@ -254,4 +267,15 @@ void gamepad_control_update(uint32_t now_us) {
     }
     rumble_update(now_us);
     update_indicators(pad.connected, now_us);
+}
+
+bool gamepad_control_connected(void) { return connected_now; }
+
+void gamepad_control_disconnected(void) {
+    // The port went back to looking for a host: whatever pad comes next starts disarmed.
+    armed            = false;
+    previous_buttons = 0u;
+    mode_holding     = false;
+    mode_hold_done   = false;
+    connected_now    = false;
 }

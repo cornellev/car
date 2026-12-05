@@ -64,8 +64,22 @@ void rpm_read_all(float wheel_rpm[RPM_WHEEL_COUNT], uint32_t now_us) {
     restore_interrupts(interrupt_state);
 
     for (uint i = 0; i < RPM_WHEEL_COUNT; ++i) {
-        if (!seen[i] || periods[i] == 0u ||
-            (uint32_t)(now_us - last_edges[i]) > RPM_STALE_TIMEOUT_US) {
+        // Signed: an edge between the caller reading the time and the snapshot above is
+        // newer than now_us, and must not read as 71 minutes old.
+        const bool stale =
+            seen[i] && (int32_t)(now_us - last_edges[i]) > (int32_t)RPM_STALE_TIMEOUT_US;
+        if (stale) {
+            // Forget the wheel until its next two edges, so the timer wrapping can't
+            // make that old edge look recent again, and the first edge after a stop
+            // doesn't reuse the period from before it.
+            const uint32_t state = save_and_disable_interrupts();
+            if (last_edge_us[i] == last_edges[i]) {
+                edge_seen[i]      = false;
+                edge_period_us[i] = 0u;
+            }
+            restore_interrupts(state);
+        }
+        if (!seen[i] || stale || periods[i] == 0u) {
             wheel_rpm[i] = 0.0f;
         } else {
             wheel_rpm[i] = 60000000.0f / ((float)periods[i] * (float)RPM_PULSES_PER_REV);

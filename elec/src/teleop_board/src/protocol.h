@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 // Payload bytes after the type byte.
-#define PROTO_VERSION 5u  // in telemetry; 4 = COBS framing, SI floats; 5 = modes (byte 46, MODE)
+#define PROTO_VERSION 6u  // in telemetry; 4 = COBS, SI floats; 5 = modes; 6 = steering in volts
 #define PROTO_DRIVE_PAYLOAD \
     12u  // f32 steering deg (+ = left), f32 speed m/s, f32 brake 0..1 (bench: -1..1 rate)
 #define PROTO_FAILSAFE_PAYLOAD   1u   // uint8 reason (1 = operator controller lost)

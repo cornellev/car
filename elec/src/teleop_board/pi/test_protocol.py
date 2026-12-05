@@ -26,12 +26,12 @@ def firmware_cobs_encode(data: bytes) -> bytes:
     return bytes(out[:written])
 
 
-def telemetry_payload(steering_deg=0.0, brake=0.0, wheels=(0.0, 0.0, 0.0, 0.0), speed=0.0,
+def telemetry_payload(steering_v=0.0, brake=0.0, wheels=(0.0, 0.0, 0.0, 0.0), speed=0.0,
                       throttle=0.0, status=0, steer_v=0.0, brake_v=0.0, brake_steps=0,
                       mode=protocol.MODE_VEHICLE, version=protocol.VERSION) -> bytes:
     # Built field by field at the offsets in make_telemetry() (../main.c).
     payload = bytearray(48)
-    struct.pack_into("<f", payload, 0, steering_deg)
+    struct.pack_into("<f", payload, 0, steering_v)
     struct.pack_into("<f", payload, 4, brake)
     for i, wheel in enumerate(wheels):  # FL, FR, BR, BL
         struct.pack_into("<f", payload, 8 + 4 * i, wheel)
@@ -101,19 +101,23 @@ class EncodeTest(unittest.TestCase):
         self.assertEqual(self.drive(frame), (-12.5, 2.25, 0.5))
 
     def test_command_converts_operator_units(self):
-        steering, speed, brake = self.drive(protocol.encode_command(-12.34, 5.0, 42.5))
-        self.assertAlmostEqual(steering, -12.34, places=4)
+        # Steering goes out as given: sensor volts from straight ahead.
+        steering, speed, brake = self.drive(protocol.encode_command(-0.1234, 5.0, 42.5))
+        self.assertAlmostEqual(steering, -0.1234, places=6)
         self.assertAlmostEqual(speed, 5.0 * 0.44704, places=6)  # mph -> m/s
         self.assertAlmostEqual(brake, 0.425, places=6)          # percent -> fraction
 
     def test_command_clamps_to_firmware_limits(self):
-        limit = protocol.STEER_ANGLE_MAX_DEG  # STEER_LIMIT_V, about 104 deg
-        steering, speed, brake = self.drive(protocol.encode_command(150.0, 99.0, 150.0))
+        limit = protocol.STEER_LIMIT_V  # 0.7 V either side of straight ahead
+        steering, speed, brake = self.drive(protocol.encode_command(1.5, 99.0, 150.0))
         self.assertAlmostEqual(steering, limit, places=4)
         self.assertAlmostEqual(speed, protocol.SPEED_MAX_MPH * protocol.MPH_TO_MPS, places=5)
         self.assertEqual(brake, 1.0)
-        self.assertEqual(self.drive(protocol.encode_command(-150.0, -5.0, -1.0))[1:], (0.0, 0.0))
-        self.assertAlmostEqual(self.drive(protocol.encode_command(-150.0, 0, 0))[0], -limit,
+        self.assertEqual(self.drive(protocol.encode_command(-1.5, -5.0, -1.0))[1:], (0.0, 0.0))
+        self.assertAlmostEqual(self.drive(protocol.encode_command(-1.5, 0, 0))[0], -limit,
+                               places=4)
+        # Old "degree" values can't slip through as huge targets.
+        self.assertAlmostEqual(self.drive(protocol.encode_command(104.0, 0, 0))[0], limit,
                                places=4)
 
     def test_non_finite_values_send_zero(self):
@@ -122,8 +126,10 @@ class EncodeTest(unittest.TestCase):
                                                             float("nan"))), (0.0, 0.0, 0.0))
 
     def test_steering_window_is_in_volts(self):
-        self.assertAlmostEqual(protocol.STEER_ANGLE_MAX_DEG * abs(protocol.STEER_SENSOR_V_PER_DEG),
-                               protocol.STEER_LIMIT_V)
+        self.assertAlmostEqual(protocol.STEER_LIMIT_V, 0.7)
+        # The trim cap was 10 of the firmware's old "degrees".
+        self.assertAlmostEqual(protocol.STEER_TRIM_MAX_V,
+                               10 * abs(protocol.STEER_SENSOR_V_PER_DEG), places=3)
         self.assertAlmostEqual(protocol.STEER_ZERO_V_MIN, 0.8)
         self.assertAlmostEqual(protocol.STEER_ZERO_V_MAX, 2.5)
 
@@ -161,10 +167,12 @@ class EncodeTest(unittest.TestCase):
                 protocol.encode_mode(mode)
 
     def test_steer_trim_layout(self):
-        parsed = decode_one(protocol.encode_steer_trim(-0.5))
+        parsed = decode_one(protocol.encode_steer_trim(-0.0035))
         self.assertEqual(parsed.type, protocol.TYPE_STEER_TRIM)
-        self.assertEqual(parsed.payload, struct.pack("<f", -0.5))  # degrees, + = left
-        span = 2 * protocol.STEER_TRIM_MAX_DEG
+        self.assertEqual(parsed.payload, struct.pack("<f", -0.0035))  # volts, + = left
+        span = 2 * protocol.STEER_TRIM_MAX_V
+        self.assertEqual(decode_one(protocol.encode_steer_trim(0.5)).payload,
+                         struct.pack("<f", span))  # an old 0.5 "degree" step is clamped
         self.assertEqual(decode_one(protocol.encode_steer_trim(1e40)).payload,
                          struct.pack("<f", span))
         self.assertEqual(decode_one(protocol.encode_steer_trim(float("nan"))).payload,
@@ -178,13 +186,13 @@ class EncodeTest(unittest.TestCase):
 class TelemetryTest(unittest.TestCase):
     def test_fields_follow_main_c_layout(self):
         status = 0b1001_1011_1101 | protocol.STATUS_CLUTCHES_ENGAGED
-        frame = telemetry_frame(steering_deg=-15.5, brake=0.425, wheels=(1.0, 2.0, 3.0, 4.0),
+        frame = telemetry_frame(steering_v=-0.155, brake=0.425, wheels=(1.0, 2.0, 3.0, 4.0),
                                 speed=2.5, throttle=0.1234, status=status, steer_v=1.65,
                                 brake_v=0.512, brake_steps=-35, mode=protocol.MODE_BENCH)
         parsed = decode_one(frame)
         self.assertEqual(parsed.type, protocol.TYPE_TELEMETRY)
         t = protocol.Telemetry.from_payload(parsed.payload)
-        self.assertAlmostEqual(t.steering_deg, -15.5)
+        self.assertAlmostEqual(t.steering_v, -0.155, places=6)  # volts from straight ahead
         self.assertAlmostEqual(t.brake_fraction, 0.425, places=6)
         self.assertAlmostEqual(t.brake_percent, 42.5, places=4)
         self.assertEqual((t.wheel_front_left, t.wheel_front_right,
@@ -209,7 +217,7 @@ class TelemetryTest(unittest.TestCase):
         self.assertAlmostEqual(t.brake_volts, 0.512, places=6)
         self.assertEqual(t.brake_steps, -35)
         self.assertEqual(t.mode, protocol.MODE_BENCH)
-        self.assertEqual(t.protocol_version, 5)
+        self.assertEqual(t.protocol_version, 6)
 
     def test_brake_can_read_below_zero(self):
         t = protocol.Telemetry.from_payload(telemetry_payload(brake=-0.02))
@@ -241,39 +249,39 @@ class TelemetryTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 protocol.Telemetry.from_payload(bytes(length))
         with self.assertRaises(ValueError):
-            protocol.Telemetry.from_payload(telemetry_payload(version=4))
+            protocol.Telemetry.from_payload(telemetry_payload(version=5))
 
 
 class ParserTest(unittest.TestCase):
     def test_split_reads_and_back_to_back_delimiters(self):
-        stream = (b"\x00" + telemetry_frame(steering_deg=1.0) + b"\x00\x00"
-                  + telemetry_frame(steering_deg=2.0))
+        stream = (b"\x00" + telemetry_frame(steering_v=1.0) + b"\x00\x00"
+                  + telemetry_frame(steering_v=2.0))
         parser = protocol.FrameParser()
         frames = [f for byte in stream for f in parser.feed(bytes([byte]))]
-        self.assertEqual([protocol.Telemetry.from_payload(f.payload).steering_deg
+        self.assertEqual([protocol.Telemetry.from_payload(f.payload).steering_v
                           for f in frames], [1.0, 2.0])
         self.assertEqual(parser.bad_frames, 0)
 
     def test_drops_the_partial_frame_before_the_first_delimiter(self):
-        frame = telemetry_frame(steering_deg=3.0)
+        frame = telemetry_frame(steering_v=3.0)
         parser = protocol.FrameParser()
         frames = list(parser.feed(frame[5:] + frame))
         self.assertEqual(len(frames), 1)
         self.assertEqual((parser.good_frames, parser.bad_frames), (1, 0))
 
     def test_corrupt_frame_is_dropped_and_next_recovered(self):
-        corrupt = bytearray(telemetry_frame(steering_deg=1.0))
+        corrupt = bytearray(telemetry_frame(steering_v=1.0))
         corrupt[0] = 0x7F  # first code byte now runs past the end
         parser = protocol.FrameParser(synced=True)
-        frames = list(parser.feed(bytes(corrupt) + telemetry_frame(steering_deg=2.0)))
-        self.assertEqual([protocol.Telemetry.from_payload(f.payload).steering_deg
+        frames = list(parser.feed(bytes(corrupt) + telemetry_frame(steering_v=2.0)))
+        self.assertEqual([protocol.Telemetry.from_payload(f.payload).steering_v
                           for f in frames], [2.0])
         self.assertEqual(parser.bad_frames, 1)
 
     def test_overlong_run_is_dropped(self):
         parser = protocol.FrameParser(synced=True)
         frames = list(parser.feed(b"\x01" * (protocol.MAX_ENCODED + 5) + b"\x00"
-                                  + telemetry_frame(steering_deg=4.0)))
+                                  + telemetry_frame(steering_v=4.0)))
         self.assertEqual(len(frames), 1)
         self.assertEqual(parser.bad_frames, 1)
 
@@ -359,8 +367,8 @@ class FakeFirmware:
 
 @unittest.skipIf(os.environ.get("SKIP_LINK_TESTS"), "link tests disabled")
 class LinkTest(unittest.TestCase):
-    # set_command(5 deg, 1.5 mph, 20 %) as it arrives at the firmware.
-    SENT = (5.0, round(1.5 * protocol.MPH_TO_MPS, 4), 0.2)
+    # set_command(0.25 V, 1.5 mph, 20 %) as it arrives at the firmware.
+    SENT = (0.25, round(1.5 * protocol.MPH_TO_MPS, 4), 0.2)
 
     def run_link(self, firmware, seconds, failsafe=False, clutches=None, trims=()):
         try:
@@ -370,7 +378,7 @@ class LinkTest(unittest.TestCase):
         vehicle = link.VehicleLink("fake", send_hz=20)
         vehicle._serial = firmware
         with vehicle:
-            vehicle.set_command(5.0, 1.5, 20.0)
+            vehicle.set_command(0.25, 1.5, 20.0)
             vehicle.set_clutches(clutches)
             for step in trims:
                 vehicle.send_steer_trim(step)
@@ -385,7 +393,7 @@ class LinkTest(unittest.TestCase):
         vehicle, telemetry = self.run_link(firmware, 1.0)
         self.assertTrue(telemetry.command_active)
         self.assertIn(self.SENT, firmware.accepted)
-        self.assertEqual(firmware.accepted[-1], (5.0, 0.0, 0.2),
+        self.assertEqual(firmware.accepted[-1], (0.25, 0.0, 0.2),
                          "close() must send zero speed, keeping steering and brake")
         self.assertEqual((vehicle.stats.bad_frames, vehicle.stats.ignored_frames), (0, 0))
 
@@ -403,9 +411,9 @@ class LinkTest(unittest.TestCase):
 
     def test_trim_steps_are_sent_once_each(self):
         firmware = FakeFirmware()
-        vehicle, telemetry = self.run_link(firmware, 1.0, trims=(0.5, 0.5, -0.5))
+        vehicle, telemetry = self.run_link(firmware, 1.0, trims=(0.0625, 0.0625, -0.0625))
         self.assertTrue(telemetry.command_active)
-        self.assertEqual(firmware.trim_steps, [0.5, 0.5, -0.5])
+        self.assertEqual(firmware.trim_steps, [0.0625, 0.0625, -0.0625])
 
     def test_failsafe_request_streams(self):
         firmware = FakeFirmware()

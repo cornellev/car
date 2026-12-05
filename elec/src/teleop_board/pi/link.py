@@ -15,6 +15,12 @@ from serial.tools import list_ports
 import protocol
 
 RPI_USB_VID = 0x2E8A  # Raspberry Pi (RP2040 pico_stdio_usb)
+# The teleop board's USB product string. Other RP2040 boards on the car (the
+# merceves board) share the vendor ID but report "Pico". udev's
+# /dev/serial/by-id names spell it with underscores:
+# usb-Raspberry_Pi_CEV_Teleop_Board_<serial>-if00.
+TELEOP_USB_PRODUCT = "CEV Teleop Board"
+DEFAULT_PORT = "/dev/ttyACM0"  # if nothing is found
 # Never 1200: opening the port at 1200 baud reboots the RP2040 into BOOTSEL.
 BAUD = 115200
 
@@ -30,11 +36,45 @@ TELEMETRY_WAIT_S = 2.0   # an open port with the firmware running has telemetry 
 REOPEN_RETRY_S = 0.2
 
 
-def find_port() -> Optional[str]:
-    for port in list_ports.comports():
-        if port.vid == RPI_USB_VID:
-            return port.device
-    return None
+class PortError(OSError):
+    """find_port() can't tell which serial port is the teleop board."""
+
+
+def _is_teleop_board(port) -> bool:
+    product = (getattr(port, "product", None) or "").replace("_", " ").strip()
+    return product.casefold() == TELEOP_USB_PRODUCT.casefold()
+
+
+def find_port(ports=None) -> Optional[str]:
+    """The teleop board's serial device: the port whose USB product is
+    TELEOP_USB_PRODUCT, else the only Raspberry Pi (RP2040) port not named
+    "Pico" (the merceves board), else None.
+    Raises PortError rather than guess between several (pass --port).
+    ports: list_ports.comports() by default."""
+    ports = list(list_ports.comports() if ports is None else ports)
+    boards = [port for port in ports if _is_teleop_board(port)]
+    if len(boards) > 1:
+        raise PortError(f"several {TELEOP_USB_PRODUCT}s found ("
+                        f"{', '.join(port.device for port in boards)}); pick one with --port")
+    if boards:
+        return boards[0].device
+    # Skips ports that name themselves "Pico": the merceves board is one, and so is
+    # teleop firmware too old for this protocol. Windows reports no product at all,
+    # so an unnamed port is still taken if it's the only one.
+    rp2040 = [port for port in ports if port.vid == RPI_USB_VID
+              and (port.product or "").strip().lower() != "pico"]
+    if len(rp2040) > 1:
+        raise PortError(f"no port reports the USB product \"{TELEOP_USB_PRODUCT}\" and "
+                        f"several RP2040 ports are listed ("
+                        + ", ".join(f"{port.device} \"{port.product or '?'}\"" for port in rp2040)
+                        + "); pick one with --port (old firmware? reflash it)")
+    return rp2040[0].device if rp2040 else None
+
+
+def default_port(port: Optional[str] = None) -> str:
+    """port if given, else find_port(), else DEFAULT_PORT. PortError if
+    several boards could be it."""
+    return port or find_port() or DEFAULT_PORT
 
 
 def _new_serial(port: str) -> serial.Serial:
@@ -61,7 +101,7 @@ class LinkStats:
     clutch_sent: int = 0
     good_frames: int = 0
     bad_frames: int = 0      # didn't COBS-decode, or too long (line noise, v3 firmware)
-    ignored_frames: int = 0  # decoded, but not v4 telemetry of the right length
+    ignored_frames: int = 0  # decoded, but not protocol-version telemetry of the right length
 
 
 class VehicleLink:
@@ -75,7 +115,7 @@ class VehicleLink:
         self._send_commands = send_commands
 
         self._lock = threading.Lock()
-        self._steering_deg = 0.0
+        self._steering_v = 0.0
         self._speed_mph = 0.0
         self._brake_percent = 0.0
         self._brake_min = 0.0
@@ -121,14 +161,15 @@ class VehicleLink:
                 pass
         self._serial.close()
 
-    def set_command(self, steering_deg: float, speed_mph: float,
+    def set_command(self, steering_v: float, speed_mph: float,
                     brake_percent: float, signed_brake: bool = False) -> None:
-        """Streams this command (operator units; protocol.encode_command
-        converts them to m/s and a brake fraction); also ends any failsafe
-        request. signed_brake (bench mode only) lets brake_percent go to
-        -100: a motor rate toward released."""
+        """Streams this command (steering in sensor volts from straight ahead,
+        + = left; speed and brake in operator units, which
+        protocol.encode_command converts to m/s and a brake fraction); also
+        ends any failsafe request. signed_brake (bench mode only) lets
+        brake_percent go to -100: a motor rate toward released."""
         with self._lock:
-            self._steering_deg = steering_deg
+            self._steering_v = steering_v
             self._speed_mph = speed_mph
             self._brake_percent = brake_percent
             self._brake_min = -protocol.BRAKE_MAX_PERCENT if signed_brake else 0.0
@@ -146,10 +187,10 @@ class VehicleLink:
         with self._lock:
             self._clutches = engaged
 
-    def send_steer_trim(self, step_deg: float) -> None:
-        """Sends one steering trim step (+ = left) with the next command."""
+    def send_steer_trim(self, step_v: float) -> None:
+        """Sends one steering trim step, in volts (+ = left), with the next command."""
         with self._lock:
-            self._trim_steps.append(step_deg)
+            self._trim_steps.append(step_v)
 
     def set_speed_zero(self) -> None:
         with self._lock:
@@ -177,7 +218,7 @@ class VehicleLink:
                 frame = protocol.encode_failsafe(self._failsafe_reason)
                 self.stats.failsafe_sent += 1
             else:
-                frame = protocol.encode_command(self._steering_deg, self._speed_mph,
+                frame = protocol.encode_command(self._steering_v, self._speed_mph,
                                                 self._brake_percent, brake_min=self._brake_min)
                 self.stats.commands_sent += 1
             if self._clutches is not None:
@@ -290,9 +331,16 @@ def _refused(latest: protocol.Telemetry, age: float, mode: int, timeout: float) 
         why = f"a wheel is turning ({rpm:.0f} rpm)"
     elif latest.throttle_fraction > 0.0:
         why = f"the throttle is on ({latest.throttle_percent:.0f}%)"
+    elif (latest.vehicle_mode
+          and latest.brake_fraction > protocol.MODE_SWITCH_MAX_BRAKE_FRACTION):
+        # Vehicle mode only: bench mode's brake reading isn't calibrated.
+        why = (f"the brake is applied ({latest.brake_percent:.0f}%, above "
+               f"{protocol.MODE_SWITCH_MAX_BRAKE_FRACTION * 100:g}%); the reboot would "
+               "release it")
     else:
-        why = ("the vehicle may be moving (a wheel above "
-               f"{protocol.MODE_SWITCH_MAX_RPM:g} rpm or throttle in the last 3 s)")
+        why = ("the vehicle may be moving or held by the brake (a wheel above "
+               f"{protocol.MODE_SWITCH_MAX_RPM:g} rpm, throttle in the last 3 s, or a "
+               f"brake target above {protocol.MODE_SWITCH_MAX_BRAKE_FRACTION * 100:g}%)")
     return (f"the board refused {wanted} mode for {timeout:g} s and is still in "
             f"{latest.mode_name} mode: {why}")
 
@@ -307,7 +355,7 @@ def set_mode(port: str, mode: int, timeout: float = MODE_SWITCH_TIMEOUT_S,
     RP2040 port find() reports, if the path changed) and checks the new mode.
 
     Raises ModeSwitchError if the board refuses until the timeout (the
-    vehicle may be moving), comes back in another mode, or doesn't come back;
+    vehicle may be moving, or in vehicle mode the brake is applied), comes back in another mode, or doesn't come back;
     and the port's SerialException (an OSError) if it can't be opened at all.
     Don't run it while another program has the port open."""
     protocol.encode_mode(mode)  # ValueError for a mode that doesn't exist
@@ -347,7 +395,11 @@ def set_mode(port: str, mode: int, timeout: float = MODE_SWITCH_TIMEOUT_S,
     # Rebooting: retry the same path (it usually comes back unchanged) and
     # whatever RP2040 port is listed, until the board answers.
     while time.monotonic() < deadline:
-        for candidate in dict.fromkeys(p for p in (port, find()) if p):
+        try:
+            found = find()
+        except PortError:
+            found = None  # several candidates: keep to the path it had
+        for candidate in dict.fromkeys(p for p in (port, found) if p):
             try:
                 port_serial = open_port(candidate)
             except (serial.SerialException, OSError):

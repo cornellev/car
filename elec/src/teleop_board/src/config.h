@@ -197,9 +197,17 @@
 #include "mode.h"
 #define BENCH_MODE     (teleop_mode == MODE_BENCH)
 #define CALIBRATE_MODE (teleop_mode == MODE_CALIBRATE)
-// A mode request (PROTO_TYPE_MODE) is refused unless the vehicle is stopped:
-// every wheel at or below FAILSAFE_MOVING_RPM and no throttle within
-// FAILSAFE_THROTTLE_RECENT_US.
+// A mode request (PROTO_TYPE_MODE) is refused unless the vehicle is stopped and
+// not held by the brake: every wheel at or below FAILSAFE_MOVING_RPM, no throttle
+// within FAILSAFE_THROTTLE_RECENT_US, and the brake (measured and target) at or
+// below MODE_SWITCH_MAX_BRAKE_PERCENT. The reboot releases the clutches and with
+// them the brake, so a car held on a slope would roll.
+#define MODE_SWITCH_MAX_BRAKE_PERCENT BRAKE_THROTTLE_INTERLOCK_PERCENT
+// Bench and calibration modes go back to vehicle mode on their own once nothing
+// has used them for this long (no host holding the port open, no gamepad) and a
+// mode switch is allowed: a bench tool that died, or a Pi unplugged, doesn't leave
+// the board with its interlocks off.
+#define MODE_REVERT_US 30000000u
 // Bench steering: the step rate scales with the commanded angle (stick
 // deflection), from 0 at center to this at full travel, in that direction.
 // 1600 steps/rev at 8x microstepping, so 500 steps/s = 0.31 rev/s.
@@ -208,7 +216,8 @@
 // stick) and sets the step rate the same way, + toward applied, - toward
 // released, 0 stopped. Commands stopping stop it too (no failsafe ramp).
 #define BENCH_BRAKE_MAX_STEPS_PER_S 2000.0f
-// Calibration steering jog at full command: 500 steps/s = about 112 deg/s.
+// Calibration steering jog at full command: 500 steps/s = about 28 sensor deg/s
+// (17.8 steps per sensor degree), 0.19 V/s.
 #define CALIBRATE_STEER_MAX_STEPS_PER_S 500.0f
 #define OPEN_LOOP_STEER_MAX_STEPS_PER_S \
     (BENCH_MODE ? BENCH_STEER_MAX_STEPS_PER_S : CALIBRATE_STEER_MAX_STEPS_PER_S)
@@ -515,13 +524,13 @@ static inline float speed_mph_to_pwm_percent(float speed_mph) {
 #define GAMEPAD_REPORT_TIMEOUT_US     100000u
 #define GAMEPAD_STICK_DEADZONE        0.08f
 #define GAMEPAD_TRIGGER_DEADZONE      0.05f
-#define GAMEPAD_MAX_STEER_DEG         STEER_ANGLE_MAX_DEG
+#define GAMEPAD_MAX_STEER_V           STEER_LIMIT_V  // the whole window
 #define GAMEPAD_SPEED_LIMIT_START_MPH 1.0f
 #define GAMEPAD_SPEED_STEP_MPH        1.0f
 // 1 if pushing the stick left steers right on this vehicle.
 #define GAMEPAD_INVERT_STEERING 0
-// D-pad left/right: each press trims straight ahead this far (vehicle mode).
-#define GAMEPAD_STEER_TRIM_STEP_DEG 0.5f
+// D-pad left/right: each press trims straight ahead this far, in steering sensor volts.
+#define GAMEPAD_STEER_TRIM_STEP_V (0.5f * STEER_V_PER_DEG_ABS)
 // Holding Circle + Triangle this long while disarmed and stopped switches between
 // vehicle and bench mode (the board reboots; the pad reconnects).
 #define GAMEPAD_MODE_HOLD_US 3000000u

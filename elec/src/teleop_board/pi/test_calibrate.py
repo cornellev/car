@@ -18,22 +18,25 @@ SLOPE = 0.006715
 @unittest.skipIf(calibrate is None, "pyserial not installed")
 class SteeringResultTest(unittest.TestCase):
     def test_asymmetric_limits_from_straight_ahead(self):
-        # Zero at 1.2 V, right 60 deg below it, left 70 deg above it.
-        r = calibrate.steering_result(1.2, 1.2 - 60 * SLOPE, 1.2 + 70 * SLOPE,
-                                      1.2 + 0.5 * SLOPE, SLOPE, left_jog_dv=0.3)
-        self.assertAlmostEqual(r.min_deg, -60.0, places=3)
-        self.assertAlmostEqual(r.max_deg, 70.0, places=3)
+        # Zero at 1.2 V, right 0.4 V below it, left 0.47 V above it.
+        r = calibrate.steering_result(1.2, 0.8, 1.67, 1.203, SLOPE, left_jog_dv=0.3)
+        self.assertAlmostEqual(r.min_v, -0.4)
+        self.assertAlmostEqual(r.max_v, 0.47)
         self.assertAlmostEqual(r.v_per_deg, SLOPE)
-        self.assertAlmostEqual(r.return_deg, 0.5, places=3)
+        self.assertAlmostEqual(r.return_v, 0.003)
         self.assertFalse(r.step_sign_flipped)
         self.assertEqual(calibrate.check_steering(r), [])
 
     def test_sensor_running_the_other_way_flips_the_scale(self):
-        r = calibrate.steering_result(1.2, 1.2 + 60 * SLOPE, 1.2 - 70 * SLOPE,
-                                      None, SLOPE, left_jog_dv=-0.3)
+        # Volts from straight ahead are + = left whichever way the sensor runs.
+        r = calibrate.steering_result(1.2, 1.6, 0.73, 1.19, SLOPE, left_jog_dv=-0.3)
         self.assertAlmostEqual(r.v_per_deg, -SLOPE)
-        self.assertAlmostEqual(r.min_deg, -60.0, places=3)
-        self.assertAlmostEqual(r.max_deg, 70.0, places=3)
+        self.assertAlmostEqual(r.min_v, -0.4)
+        self.assertAlmostEqual(r.max_v, 0.47)
+        self.assertAlmostEqual(r.return_v, 0.01)
+        right, left = calibrate.limit_volts(r)
+        self.assertAlmostEqual(right, 0.4)
+        self.assertAlmostEqual(left, 0.47)
         self.assertFalse(r.step_sign_flipped)
 
     def test_left_arrow_turning_right_means_step_sign_flipped(self):
@@ -45,6 +48,13 @@ class SteeringResultTest(unittest.TestCase):
         r = calibrate.steering_result(1.2, 1.0, 1.6, None, SLOPE, left_jog_dv=0.0)
         self.assertIsNone(r.step_sign_flipped)
 
+    def test_limits_too_close_to_straight_ahead_are_a_problem(self):
+        # 0.02 V is about 3 of the firmware's old "degrees": below MIN_STEER_V.
+        r = calibrate.steering_result(1.2, 1.18, 1.67, None, SLOPE, left_jog_dv=0.0)
+        problems = calibrate.check_steering(r)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("right limit reads -0.020 V", problems[0])
+
     def test_both_points_on_one_side_is_a_problem(self):
         # Right and left both above straight ahead.
         r = calibrate.steering_result(1.2, 1.2 + 10 * SLOPE, 1.2 + 70 * SLOPE,
@@ -52,10 +62,10 @@ class SteeringResultTest(unittest.TestCase):
         self.assertTrue(calibrate.check_steering(r))
 
     def test_values_are_config_literals(self):
-        r = calibrate.SteeringResult(1.2168, -60.04, 70.0, -SLOPE, None, None)
+        r = calibrate.SteeringResult(1.2168, -0.4032, 0.47, -SLOPE, None, None)
         self.assertEqual(calibrate.steering_values(r),
                          {"STEER_SENSOR_V_CENTER": "1.217f",
-                          "STEER_LIMIT_V": "0.403f",  # the nearer side: 60.04 deg
+                          "STEER_LIMIT_V": "0.403f",  # the nearer side
                           "STEER_SENSOR_V_PER_DEG": "-0.006715f"})
 
 
@@ -135,7 +145,7 @@ class MainSwitchesModeTest(unittest.TestCase):
     mode afterwards, also when it's interrupted."""
 
     def setUp(self):
-        self.real = calibrate.temporary_mode, calibrate.run_steering, calibrate.find_port
+        self.real = calibrate.temporary_mode, calibrate.run_steering, calibrate.default_port
         self.events = []
         events = self.events
 
@@ -154,10 +164,10 @@ class MainSwitchesModeTest(unittest.TestCase):
                 return False
 
         calibrate.temporary_mode = FakeTemporaryMode
-        calibrate.find_port = lambda: "/dev/ttyACM0"
+        calibrate.default_port = lambda port=None: port or "/dev/ttyACM0"
 
     def tearDown(self):
-        calibrate.temporary_mode, calibrate.run_steering, calibrate.find_port = self.real
+        calibrate.temporary_mode, calibrate.run_steering, calibrate.default_port = self.real
 
     def test_cancel_runs_in_calibrate_mode_and_restores(self):
         def run_steering(port, v_per_deg):

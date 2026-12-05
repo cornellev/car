@@ -48,6 +48,10 @@ impl BrakeDecision {
                 self.overspeed_since.get_or_insert(now);
             }
             Some(excess) if excess < OVERSPEED_OFF_MPS => self.overspeed_since = None,
+            // while released, the excess must stay over OVERSPEED_ON_MPS for the whole of
+            // OVERSPEED_PERSIST: one noisy sample over it doesn't start a brake that the
+            // hysteresis band below then completes
+            Some(_) if !self.on => self.overspeed_since = None,
             None if !self.on => self.overspeed_since = None,
             _ => {} // inside the hysteresis band, or holding while blind
         }
@@ -134,6 +138,17 @@ mod tests {
         // the same excess held for OVERSPEED_PERSIST does
         assert!(!brake.update(t + ms(400) + OVERSPEED_PERSIST - ms(1), 1.0, Some(2.0)));
         assert!(brake.update(t + ms(400) + OVERSPEED_PERSIST, 1.0, Some(2.0)));
+    }
+
+    #[test]
+    fn one_spike_then_a_moderate_excess_does_not_brake() {
+        let t = Instant::now();
+        let mut brake = BrakeDecision::default();
+        assert!(!brake.update(t, 1.0, Some(2.0))); // over OVERSPEED_ON_MPS once
+        for i in 1..50 {
+            // then inside the band (0.25..0.75 over) for a second
+            assert!(!brake.update(t + ms(20 * i), 1.0, Some(1.5)));
+        }
     }
 
     #[test]

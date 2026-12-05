@@ -51,6 +51,11 @@ typedef struct {
 
 void vehicle_init(void);
 bool vehicle_accept_packet(const proto_packet_t* packet, uint32_t now_us);
+// Stopped (no wheel turning, no recent throttle) and not held by the brake.
+bool vehicle_mode_switch_allowed(uint32_t now_us);
+// Reboots into mode (MODE_* from src/mode.h) if it is valid, differs from the
+// current one, and vehicle_mode_switch_allowed(). Returns false if refused.
+bool vehicle_request_mode(uint8_t mode, uint8_t source, uint32_t now_us);
 void vehicle_update(uint32_t now_us);
 const vehicle_state_t* vehicle_state(void);
 

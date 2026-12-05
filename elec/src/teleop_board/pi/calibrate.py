@@ -20,6 +20,7 @@ furthest point to allow on each side, short of the hard stop. Never jog into
 the stop: the clutch slips there and the reading stops meaning anything. Run
 it again any time; it releases the clutches itself.
 
+Positions are in sensor volts from straight ahead, + = left, as on the wire.
 It prints lines for the firmware's src/config.h (../src/config.h from this
 folder in the monorepo) and the mirror in protocol.py. --write sets them in
 that config.h (comments kept) and in the protocol.py next to this script. STEER_CALIBRATED and the step sign are left
@@ -39,30 +40,33 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 import protocol
-from link import VehicleLink, find_port, temporary_mode
+from link import VehicleLink, default_port, temporary_mode
 
 FRESH_S = 0.5          # telemetry older than this is ignored
 SAMPLE_S = 1.5         # averaging window per point (about 30 telemetry frames at 20 Hz)
 STEADY_V = 0.02        # spread above this while sampling means it was moving
-MIN_STEER_DEG = 5.0    # steering: each limit must be at least this far from 0
-RETURN_WARN_DEG = 3.0  # steering: straight ahead again should read about 0
+# Steering, in sensor volts from straight ahead (5 and 3 of the firmware's
+# old "degrees" at 0.006715 V each).
+MIN_STEER_V = 0.034    # each limit must be at least this far from 0
+RETURN_WARN_V = 0.020  # straight ahead again should read about 0
 ENGAGE_SETTLE_S = 0.5  # after the clutch engages, before reading straight ahead
 # The firmware treats readings outside these as a disconnected or shorted
 # sensor (STEER/BRAKE_SENSOR_FAULT_V_* in config.h).
 SENSOR_V_MIN = 0.1
 SENSOR_V_MAX = 3.2
 
-# Steering jog: calibrate mode's step rate is the commanded angle's
-# share of STEER_ANGLE_MAX_DEG times CALIBRATE_STEER_MAX_STEPS_PER_S (500
-# steps/s, about 112 deg/s, a cap in the firmware), so these fractions of it
-# are the jog speeds.
-FULL_JOG_DEG_PER_S = 112.0
+# Steering jog: calibrate mode's step rate is the commanded value's share of
+# STEER_LIMIT_V times CALIBRATE_STEER_MAX_STEPS_PER_S (500 steps/s, a cap in
+# the firmware), so these fractions of it are the jog speeds. At 17.8 steps
+# per sensor degree (config.h, STEER_GEAR_RATIO) and 0.006715 V per degree,
+# 500 steps/s is about 0.19 V/s at the sensor.
+FULL_JOG_V_PER_S = 0.19
 JOG_SPEEDS = (0.04, 0.08, 0.12, 0.2, 0.32, 0.48, 0.72, 1.0)
-JOG_DEFAULT = 2        # index into JOG_SPEEDS: 0.12, about 13 deg/s
+JOG_DEFAULT = 2        # index into JOG_SPEEDS: 0.12, about 0.023 V/s
 # A tap (or the start of a hold) nudges at JOG_SPEEDS[0] for JOG_TAP_S, which
 # covers the terminal's delay before key repeat starts. Once repeats arrive the
 # jog runs at the selected speed and stops JOG_REPEAT_S after the last one, so
-# at full speed (about 112 deg/s) it coasts up to about 22 deg after release.
+# at full speed it coasts up to about 0.04 V after release.
 JOG_TAP_S = 0.6
 JOG_REPEAT_S = 0.2
 STEADY_TIMEOUT_S = 5.0  # straight ahead: keep trying for a steady reading this long
@@ -72,44 +76,45 @@ PROTOCOL_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "protocol
 
 @dataclass
 class SteeringResult:
-    center_v: float         # sensor volts straight ahead
-    min_deg: float          # right limit, negative
-    max_deg: float          # left limit, positive
-    v_per_deg: float        # signed: volts per degree of left turn
-    return_deg: Optional[float]  # straight ahead again, should be about 0
+    center_v: float         # sensor reading straight ahead (absolute volts)
+    # The rest are sensor volts from straight ahead, + = left (the wire's units).
+    min_v: float            # right limit, negative
+    max_v: float            # left limit, positive
+    v_per_deg: float        # signed: volts per degree of left turn, for config.h
+    return_v: Optional[float]  # straight ahead again, should be about 0
     step_sign_flipped: Optional[bool]  # True: the left arrow turned it right
 
 
 def steering_result(zero_v: float, right_v: float, left_v: float,
                     return_v: Optional[float], v_per_deg_magnitude: float,
                     left_jog_dv: float) -> SteeringResult:
-    """Limits from the readings straight ahead and at each side. The sensor
-    runs whichever way the right and left readings say; left_jog_dv is the
-    voltage change seen while the left arrow was held (0 if never)."""
+    """Limits from the sensor readings (absolute volts) straight ahead and at
+    each side. The sensor runs whichever way the right and left readings say;
+    left_jog_dv is the voltage change seen while the left arrow was held (0
+    if never). v_per_deg_magnitude only sizes config.h's STEER_SENSOR_V_PER_DEG."""
     sign = 1.0 if left_v > right_v else -1.0
-    v_per_deg = sign * abs(v_per_deg_magnitude)
     flipped = None
     if left_jog_dv != 0.0:
-        # Jogging left should raise the angle, i.e. move the voltage by +sign.
+        # Jogging left should turn left, i.e. move the voltage by +sign.
         flipped = left_jog_dv * sign < 0.0
     return SteeringResult(
         center_v=zero_v,
-        min_deg=(right_v - zero_v) / v_per_deg,
-        max_deg=(left_v - zero_v) / v_per_deg,
-        v_per_deg=v_per_deg,
-        return_deg=None if return_v is None else (return_v - zero_v) / v_per_deg,
+        min_v=(right_v - zero_v) * sign,
+        max_v=(left_v - zero_v) * sign,
+        v_per_deg=sign * abs(v_per_deg_magnitude),
+        return_v=None if return_v is None else (return_v - zero_v) * sign,
         step_sign_flipped=flipped)
 
 
 def check_steering(r: SteeringResult) -> list[str]:
     problems = []
-    if r.min_deg > -MIN_STEER_DEG:
-        problems.append(f"right limit reads {r.min_deg:+.1f} deg from straight ahead "
-                        f"(should be below {-MIN_STEER_DEG:g}): jogged the wrong way, or "
+    if r.min_v > -MIN_STEER_V:
+        problems.append(f"right limit reads {r.min_v:+.3f} V from straight ahead "
+                        f"(should be below {-MIN_STEER_V:g}): jogged the wrong way, or "
                         "the clutch slipped?")
-    if r.max_deg < MIN_STEER_DEG:
-        problems.append(f"left limit reads {r.max_deg:+.1f} deg from straight ahead "
-                        f"(should be above {MIN_STEER_DEG:g}): jogged the wrong way, or "
+    if r.max_v < MIN_STEER_V:
+        problems.append(f"left limit reads {r.max_v:+.3f} V from straight ahead "
+                        f"(should be above {MIN_STEER_V:g}): jogged the wrong way, or "
                         "the clutch slipped?")
     return problems
 
@@ -117,8 +122,7 @@ def check_steering(r: SteeringResult) -> list[str]:
 def limit_volts(r: SteeringResult) -> tuple[float, float]:
     """How far each recorded limit is from straight ahead, in sensor volts
     (right, left)."""
-    scale = abs(r.v_per_deg)
-    return abs(r.min_deg) * scale, abs(r.max_deg) * scale
+    return abs(r.min_v), abs(r.max_v)
 
 
 def steering_values(r: SteeringResult) -> dict[str, str]:
@@ -300,7 +304,7 @@ def steering_jog(screen, curses, link: VehicleLink, zero_v: float,
     message = ""
 
     def jog(fraction: float) -> None:
-        link.set_command(fraction * protocol.STEER_ANGLE_MAX_DEG, 0.0, 0.0)
+        link.set_command(fraction * protocol.STEER_LIMIT_V, 0.0, 0.0)
 
     def put(row: int, text: str, attr: int = 0) -> None:
         try:
@@ -320,13 +324,12 @@ def steering_jog(screen, curses, link: VehicleLink, zero_v: float,
         if jogger.direction and not jogger.repeating:
             moving += " (nudge)"
         put(4, f"jog speed {JOG_SPEEDS[speed] * 100:.0f}% "
-               f"(about {JOG_SPEEDS[speed] * FULL_JOG_DEG_PER_S:.0f} deg/s)   {moving}")
+               f"(about {JOG_SPEEDS[speed] * FULL_JOG_V_PER_S:.3f} V/s)   {moving}")
         if t is None:
             put(6, "no telemetry", curses.A_REVERSE)
         else:
-            angle = (t.steering_volts - zero_v) / abs(v_per_deg)
-            put(6, f"sensor {t.steering_volts:.3f} V   {angle:+6.1f} deg from straight "
-                   "(sign not known until both sides are recorded)")
+            put(6, f"sensor {t.steering_volts:.3f} V   {t.steering_volts - zero_v:+.3f} V "
+                   "from straight (sign not known until both sides are recorded)")
             if not t.clutches_engaged:
                 put(7, "CLUTCHES RELEASED - quit (Q) and run this again", curses.A_REVERSE)
         for row, (name, volts) in enumerate(readings.items(), start=9):
@@ -379,22 +382,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("axis", choices=("steering",))
-    parser.add_argument("--port", help="serial device (default: auto-detect, else /dev/ttyACM0)")
+    parser.add_argument("--port", help="serial device (default: auto-detect the teleop board, "
+                                       "else /dev/ttyACM0)")
     parser.add_argument("--write", metavar="CONFIG_H",
                         help="set the values in the firmware's src/config.h, which is "
                              "../src/config.h from this folder in the monorepo (and in "
                              "the protocol.py next to this script)")
     parser.add_argument("--v-per-deg", type=float, default=protocol.STEER_SENSOR_V_PER_DEG,
-                        help="steering sensor volts per degree (default: protocol.py's "
-                             "STEER_SENSOR_V_PER_DEG; only its size is used)")
+                        help="steering sensor volts per degree, for config.h's "
+                             "STEER_SENSOR_V_PER_DEG (default: protocol.py's mirror of it; "
+                             "only its size is used, the sign is measured)")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    port = args.port or find_port() or "/dev/ttyACM0"
     protocol_values: dict[str, float] = {}
     try:
+        port = default_port(args.port)
         # Back to vehicle mode however this ends (the reboot releases the clutches).
         with temporary_mode(port, protocol.MODE_CALIBRATE) as switch:
             result = run_steering(switch.port, args.v_per_deg)
@@ -407,8 +412,8 @@ def main(argv: list[str]) -> int:
         if problems:
             print("Nothing written. Run this again.")
             return 1
-        if result.return_deg is not None and abs(result.return_deg) > RETURN_WARN_DEG:
-            print(f"WARNING: straight ahead again read {result.return_deg:+.1f} deg "
+        if result.return_v is not None and abs(result.return_v) > RETURN_WARN_V:
+            print(f"WARNING: straight ahead again read {result.return_v:+.3f} V "
                   "(the clutch may have slipped, or straight ahead was eyeballed "
                   "differently); consider running this again.")
         if result.step_sign_flipped:

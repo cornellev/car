@@ -5,12 +5,22 @@
 # the board starts in vehicle mode (python3 mode.py switches modes).
 # Default: ~/teleop_board.uf2 (where deploy_pi.ps1 -Firmware puts it), else,
 # run from the monorepo (elec/src/teleop_board/pi), the firmware in
-# elec/build/src/teleop_board/.
+# elec/build/src/teleop_board/. The port is the board's
+# /dev/serial/by-id/*CEV_Teleop_Board* link if there is one, else
+# /dev/ttyACM0; set PORT to override.
 set -eu
 
 UF2=${1:-$HOME/teleop_board.uf2}
 BUILT=$(dirname "$0")/../../../build/src/teleop_board/teleop_board.uf2
 if [ $# -eq 0 ] && [ ! -f "$UF2" ] && [ -f "$BUILT" ]; then UF2=$BUILT; fi
+# The board's own by-id name (USB product "CEV Teleop Board"), so the 1200-baud
+# reset never hits another RP2040 such as the merceves board; else ttyACM0.
+# PORT=/dev/ttyACMn sh flash.sh overrides it.
+if [ -z "${PORT:-}" ]; then
+    for p in /dev/serial/by-id/*CEV_Teleop_Board*; do
+        if [ -e "$p" ]; then PORT=$p; break; fi
+    done
+fi
 PORT=${PORT:-/dev/ttyACM0}
 LABEL=/dev/disk/by-label/RPI-RP2
 

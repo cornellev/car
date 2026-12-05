@@ -4,7 +4,7 @@ import types
 import unittest
 from collections import namedtuple
 
-from controls import (ARM, CLUTCH, DISARM, LIMIT_DOWN, LIMIT_UP, STEER_TRIM_STEP_DEG, TRIM_LEFT,
+from controls import (ARM, CLUTCH, DISARM, LIMIT_DOWN, LIMIT_UP, STEER_TRIM_STEP_V, TRIM_LEFT,
                       TRIM_RIGHT, ControlMapper, GamepadState, RumbleCues)
 
 
@@ -14,7 +14,7 @@ def pad(steer=0.0, throttle=0.0, brake=0.0, buttons=(), connected=True):
 
 class ControlMapperTest(unittest.TestCase):
     def setUp(self):
-        self.mapper = ControlMapper(max_speed=2.0, max_steer=30.0, speed_step=0.25)
+        self.mapper = ControlMapper(max_speed=2.0, max_steer_v=0.3, speed_step=0.25)
 
     def arm(self):
         self.mapper.update(pad())
@@ -103,28 +103,35 @@ class ControlMapperTest(unittest.TestCase):
         self.assertTrue(self.mapper.clutches_engaged)
 
     def test_steering_direction_and_deadzone(self):
-        self.assertEqual(self.mapper.update(pad(steer=0.05)).steering_deg, 0.0)
-        self.assertAlmostEqual(self.mapper.update(pad(steer=-1.0)).steering_deg, 30.0)  # left = +deg
-        self.assertAlmostEqual(self.mapper.update(pad(steer=1.0)).steering_deg, -30.0)
-        inverted = ControlMapper(2.0, 30.0, invert_steering=True)
-        self.assertAlmostEqual(inverted.update(pad(steer=-1.0)).steering_deg, -30.0)
+        self.assertEqual(self.mapper.update(pad(steer=0.05)).steering_v, 0.0)
+        self.assertAlmostEqual(self.mapper.update(pad(steer=-1.0)).steering_v, 0.3)  # left = +V
+        self.assertAlmostEqual(self.mapper.update(pad(steer=1.0)).steering_v, -0.3)
+        inverted = ControlMapper(2.0, 0.3, invert_steering=True)
+        self.assertAlmostEqual(inverted.update(pad(steer=-1.0)).steering_v, -0.3)
+
+    def test_trim_step_is_in_volts(self):
+        # 0.5 of the firmware's old "degrees" (0.006715 V each), well inside
+        # the +/-STEER_TRIM_MAX_V cap.
+        self.assertAlmostEqual(STEER_TRIM_STEP_V, 0.5 * 0.006715, places=3)
+        import protocol
+        self.assertLess(STEER_TRIM_STEP_V, protocol.STEER_TRIM_MAX_V / 10)
 
     def test_trim_steps_once_per_press(self):
-        self.assertEqual(self.mapper.update(pad()).trim_deg, 0.0)
-        self.assertEqual(self.mapper.update(pad(buttons={TRIM_LEFT})).trim_deg,
-                         STEER_TRIM_STEP_DEG)  # left = +deg
-        self.assertEqual(self.mapper.update(pad(buttons={TRIM_LEFT})).trim_deg, 0.0,
+        self.assertEqual(self.mapper.update(pad()).trim_v, 0.0)
+        self.assertEqual(self.mapper.update(pad(buttons={TRIM_LEFT})).trim_v,
+                         STEER_TRIM_STEP_V)  # left = +V
+        self.assertEqual(self.mapper.update(pad(buttons={TRIM_LEFT})).trim_v, 0.0,
                          "holding the button steps once")
         self.mapper.update(pad())
-        self.assertEqual(self.mapper.update(pad(buttons={TRIM_RIGHT})).trim_deg,
-                         -STEER_TRIM_STEP_DEG)
-        inverted = ControlMapper(2.0, 30.0, invert_steering=True)
-        self.assertEqual(inverted.update(pad(buttons={TRIM_LEFT})).trim_deg,
-                         -STEER_TRIM_STEP_DEG)
+        self.assertEqual(self.mapper.update(pad(buttons={TRIM_RIGHT})).trim_v,
+                         -STEER_TRIM_STEP_V)
+        inverted = ControlMapper(2.0, 0.3, invert_steering=True)
+        self.assertEqual(inverted.update(pad(buttons={TRIM_LEFT})).trim_v,
+                         -STEER_TRIM_STEP_V)
 
     def test_trim_works_while_disarmed(self):
         self.assertFalse(self.mapper.armed)
-        self.assertNotEqual(self.mapper.update(pad(buttons={TRIM_RIGHT})).trim_deg, 0.0)
+        self.assertNotEqual(self.mapper.update(pad(buttons={TRIM_RIGHT})).trim_v, 0.0)
 
     def test_bench_brake_from_right_stick(self):
         def bench_brake(stick):

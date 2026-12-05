@@ -2,6 +2,7 @@ import contextlib
 import io
 import struct
 import time
+import types
 import unittest
 
 import protocol
@@ -22,10 +23,11 @@ class FakeBoard:
     reboot_s, as mode_reboot_into() does. open() stands in for open_serial()."""
 
     def __init__(self, mode=protocol.MODE_VEHICLE, rpm=0.0, throttle=0.0, reboot_s=0.3,
-                 port="/dev/ttyACM0", comes_back_on=None, comes_back_as=None):
+                 port="/dev/ttyACM0", comes_back_on=None, comes_back_as=None, brake=0.0):
         self.mode = mode
         self.rpm = rpm
         self.throttle = throttle
+        self.brake = brake  # measured brake fraction
         self.reboot_s = reboot_s
         self.port = port
         self.comes_back_on = comes_back_on
@@ -53,7 +55,9 @@ class FakeBoard:
         requested = frame.payload[0]
         self.mode_requests.append(requested)
         moving = self.rpm > protocol.MODE_SWITCH_MAX_RPM or self.throttle > 0.0
-        if requested not in protocol.MODE_NAMES or requested == self.mode or moving:
+        braked = (self.mode == protocol.MODE_VEHICLE
+                  and self.brake > protocol.MODE_SWITCH_MAX_BRAKE_FRACTION)
+        if requested not in protocol.MODE_NAMES or requested == self.mode or moving or braked:
             return  # ignored, no reply
         self.boots += 1
         self.mode = requested if self.comes_back_as is None else self.comes_back_as
@@ -63,7 +67,8 @@ class FakeBoard:
 
     def telemetry(self) -> bytes:
         wheels = (self.rpm / 60.0,) * 4
-        return telemetry_frame(mode=self.mode, wheels=wheels, throttle=self.throttle)
+        return telemetry_frame(mode=self.mode, wheels=wheels, throttle=self.throttle,
+                               brake=self.brake)
 
 
 class FakePort:
@@ -105,6 +110,74 @@ class FakePort:
         self.is_open = False
 
 
+def port_info(device, vid=0x2E8A, product=None):
+    """A stand-in for pyserial's ListPortInfo."""
+    info = types.SimpleNamespace(device=device, vid=vid, product=product)
+    return info
+
+
+@unittest.skipIf(link is None, "pyserial not installed")
+class FindPortTest(unittest.TestCase):
+    MERCEVES = port_info("/dev/ttyACM0", product="Pico")
+
+    def test_prefers_the_board_named_cev_teleop_board(self):
+        ports = [self.MERCEVES, port_info("/dev/ttyACM1", product="CEV Teleop Board"),
+                 port_info("/dev/ttyUSB0", vid=0x0403, product="FT232R")]
+        self.assertEqual(link.find_port(ports), "/dev/ttyACM1")
+
+    def test_matches_the_udev_spelling(self):
+        ports = [self.MERCEVES, port_info("/dev/ttyACM1", product="CEV_Teleop_Board")]
+        self.assertEqual(link.find_port(ports), "/dev/ttyACM1")
+
+    def test_falls_back_to_the_only_rp2040(self):
+        ports = [port_info("/dev/ttyACM3", product=None),
+                 port_info("/dev/ttyUSB0", vid=0x0403, product="FT232R")]
+        self.assertEqual(link.find_port(ports), "/dev/ttyACM3")
+        self.assertIsNone(link.find_port([port_info("/dev/ttyUSB0", vid=0x0403)]))
+        self.assertIsNone(link.find_port([]))
+
+    def test_never_takes_the_merceves_pico(self):
+        self.assertIsNone(link.find_port([self.MERCEVES]))
+        self.assertIsNone(link.find_port([self.MERCEVES, port_info("/dev/ttyACM1", product="Pico")]))
+        ports = [self.MERCEVES, port_info("/dev/ttyACM1", product=None)]
+        self.assertEqual(link.find_port(ports), "/dev/ttyACM1")
+
+    def test_refuses_to_guess_between_unnamed_rp2040s(self):
+        ports = [port_info("/dev/ttyACM0", product=None), port_info("/dev/ttyACM1", product=None)]
+        with self.assertRaisesRegex(link.PortError, "ttyACM0.*ttyACM1.*--port"):
+            link.find_port(ports)
+
+    def test_refuses_two_teleop_boards(self):
+        ports = [port_info("/dev/ttyACM0", product="CEV Teleop Board"),
+                 port_info("/dev/ttyACM1", product="CEV Teleop Board")]
+        with self.assertRaises(link.PortError):
+            link.find_port(ports)
+
+    def test_default_port(self):
+        self.assertEqual(link.default_port("/dev/ttyACM7"), "/dev/ttyACM7")
+        real = link.find_port
+        try:
+            link.find_port = lambda: None
+            self.assertEqual(link.default_port(), "/dev/ttyACM0")
+        finally:
+            link.find_port = real
+
+    def test_mode_py_reports_an_ambiguous_port(self):
+        real = link.find_port
+        output = io.StringIO()
+
+        def ambiguous():
+            raise link.PortError("several RP2040 ports are listed; pick one with --port")
+
+        try:
+            link.find_port = ambiguous
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(mode.main([]), 1)
+        finally:
+            link.find_port = real
+        self.assertIn("error: several RP2040 ports", output.getvalue())
+
+
 @unittest.skipIf(link is None, "pyserial not installed")
 class SetModeTest(unittest.TestCase):
     def set_mode(self, board, mode, timeout=3.0, port="/dev/ttyACM0"):
@@ -122,6 +195,17 @@ class SetModeTest(unittest.TestCase):
         self.assertEqual(result.port, "/dev/ttyACM0")
         # Reopening was retried while the port was gone.
         self.assertGreater(len(board.opens), 2)
+
+    def test_ambiguous_port_list_keeps_to_the_same_path(self):
+        board = FakeBoard()
+
+        def find():
+            raise link.PortError("several RP2040 ports")
+
+        result = link.set_mode("/dev/ttyACM0", protocol.MODE_BENCH, timeout=3.0,
+                               open_port=board.open, find=find)
+        self.assertEqual((result.port, result.telemetry.mode),
+                         ("/dev/ttyACM0", protocol.MODE_BENCH))
 
     def test_already_in_mode_returns_at_once(self):
         board = FakeBoard(mode=protocol.MODE_CALIBRATE)
@@ -173,10 +257,30 @@ class SetModeTest(unittest.TestCase):
         self.assertEqual(result.telemetry.mode, protocol.MODE_VEHICLE)
         self.assertGreaterEqual(len(board.mode_requests), 3)
 
+    def test_refused_with_the_brake_applied(self):
+        board = FakeBoard(brake=0.3)
+        with self.assertRaisesRegex(link.ModeSwitchError,
+                                    r"refused bench mode.*brake is applied \(30%"):
+            self.set_mode(board, protocol.MODE_BENCH, timeout=0.8)
+        self.assertEqual(board.mode, protocol.MODE_VEHICLE)
+
+    def test_brake_below_the_limit_is_not_blamed(self):
+        board = FakeBoard(brake=0.04)
+        board.receive = lambda frame: None
+        with self.assertRaises(link.ModeSwitchError) as caught:
+            self.set_mode(board, protocol.MODE_BENCH, timeout=0.6)
+        self.assertNotIn("brake is applied", str(caught.exception))
+
+    def test_wheel_turning_is_named_before_the_brake(self):
+        board = FakeBoard(rpm=30.0, brake=0.3)
+        with self.assertRaisesRegex(link.ModeSwitchError, "wheel is turning"):
+            self.set_mode(board, protocol.MODE_BENCH, timeout=0.6)
+
     def test_silent_refusal_while_stopped_names_the_possible_causes(self):
         board = FakeBoard()
         board.receive = lambda frame: None
-        with self.assertRaisesRegex(link.ModeSwitchError, "refused calibrate mode.*may be moving"):
+        with self.assertRaisesRegex(link.ModeSwitchError,
+                                    "refused calibrate mode.*may be moving.*brake"):
             self.set_mode(board, protocol.MODE_CALIBRATE, timeout=0.8)
 
     def test_board_that_never_comes_back(self):

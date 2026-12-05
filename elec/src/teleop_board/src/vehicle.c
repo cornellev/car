@@ -59,6 +59,9 @@ static float ramped_speed_mph;
 static uint32_t last_steer_update_us;
 static uint32_t last_brake_update_us;
 static bool command_seen;
+// Latched once the link times out, so the 32-bit microsecond timer wrapping
+// (every 71.6 min) can't bring a long-dead link back for USB_COMMAND_TIMEOUT_US.
+static bool link_expired;
 static bool failsafe_requested;
 static bool failsafe_active;
 static bool failsafe_braking;  // the failsafe brake ramp is running
@@ -619,15 +622,25 @@ void vehicle_init(void) {
 
 static bool vehicle_may_be_moving(uint32_t now_us);
 
+bool vehicle_mode_switch_allowed(uint32_t now_us) {
+    const bool brake_holding = state.brake_percent > MODE_SWITCH_MAX_BRAKE_PERCENT ||
+                               state.target_brake_percent > MODE_SWITCH_MAX_BRAKE_PERCENT;
+    return !vehicle_may_be_moving(now_us) && !brake_holding;
+}
+
+bool vehicle_request_mode(uint8_t mode, uint8_t source, uint32_t now_us) {
+    if (!mode_valid(mode) || mode == teleop_mode || !vehicle_mode_switch_allowed(now_us)) {
+        return false;
+    }
+    mode_reboot_into(mode, source);
+    return true;  // not reached
+}
+
 bool vehicle_accept_packet(const proto_packet_t* packet, uint32_t now_us) {
     // A mode request reboots into that mode, only while stopped. It isn't a command:
     // it neither engages the clutches nor keeps the link alive.
     if (packet->type == PROTO_TYPE_MODE && packet->length == PROTO_MODE_PAYLOAD) {
-        const uint8_t mode = packet->payload[0];
-        if (!mode_valid(mode) || mode == teleop_mode || vehicle_may_be_moving(now_us)) {
-            return false;
-        }
-        mode_reboot_into(mode);
+        return vehicle_request_mode(packet->payload[0], MODE_SOURCE_HOST, now_us);
     }
     const bool is_drive = packet->type == PROTO_TYPE_DRIVE && packet->length == PROTO_DRIVE_PAYLOAD;
     // A failsafe message keeps the link alive but asks for the same braking as
@@ -647,7 +660,8 @@ bool vehicle_accept_packet(const proto_packet_t* packet, uint32_t now_us) {
         return true;
     }
     if (is_trim) {
-        const float step_deg = proto_get_f32(&packet->payload[0]);
+        // On the wire: steering sensor volts, + = left. Inside: volts / STEER_V_PER_DEG_ABS.
+        const float step_deg = proto_get_f32(&packet->payload[0]) / STEER_V_PER_DEG_ABS;
         if (!isfinite(step_deg)) return false;
         // Before zeroing there is nothing to trim, and zeroing clears it anyway.
         if (steer_zeroed) {
@@ -665,7 +679,8 @@ bool vehicle_accept_packet(const proto_packet_t* packet, uint32_t now_us) {
     float speed_mps      = 0.0f;
     float brake_fraction = 0.0f;
     if (is_drive) {
-        steering_deg   = proto_get_f32(&packet->payload[0]);
+        // On the wire: steering sensor volts from straight ahead, + = left.
+        steering_deg   = proto_get_f32(&packet->payload[0]) / STEER_V_PER_DEG_ABS;
         speed_mps      = proto_get_f32(&packet->payload[4]);
         brake_fraction = proto_get_f32(&packet->payload[8]);
         // A NaN would slip through clampf; drop the whole command instead.
@@ -675,6 +690,7 @@ bool vehicle_accept_packet(const proto_packet_t* packet, uint32_t now_us) {
     }
     last_message_us    = now_us;
     command_seen       = true;
+    link_expired       = false;
     failsafe_requested = is_failsafe;
     if (is_failsafe) return true;
 
@@ -724,8 +740,10 @@ static bool vehicle_may_be_moving(uint32_t now_us) {
 }
 
 void vehicle_update(uint32_t now_us) {
-    const bool link_active =
-        command_seen && (uint32_t)(now_us - last_message_us) <= USB_COMMAND_TIMEOUT_US;
+    if (command_seen && (uint32_t)(now_us - last_message_us) > USB_COMMAND_TIMEOUT_US) {
+        link_expired = true;
+    }
+    const bool link_active    = command_seen && !link_expired;
     const bool command_active = link_active && !failsafe_requested;
     brake_count_steps(now_us);
     rpm_read_all(state.wheel_rpm, now_us);

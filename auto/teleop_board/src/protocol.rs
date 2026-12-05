@@ -4,7 +4,8 @@
 //! Decoded, a frame is `[type u8][payload]`. Little-endian, floats are f32. No checksum:
 //! USB CRC-checks every packet, and each type has a fixed length.
 //!
-//! - host -> board `MSG_DRIVE`: f32 steering degrees (positive left), f32 speed m/s, f32 brake 0..1
+//! - host -> board `MSG_DRIVE`: f32 steering, sensor volts from straight ahead (positive left),
+//!   f32 speed m/s, f32 brake 0..1
 //! - host -> board `MSG_FAILSAFE`: u8 reason; brakes if moving, keeps the link alive
 //! - host -> board `MSG_MODE`: u8 mode; the board reboots into it, only while stopped
 //! - board -> host `MSG_TELEMETRY`: see [`Telemetry`]
@@ -30,7 +31,7 @@ pub fn mode_name(mode: u8) -> &'static str {
 }
 
 /// Telemetry protocol version this node understands (byte 47 of the payload).
-pub const PROTOCOL_VERSION: u8 = 5; // 5: modes (byte 47 of the frame, MSG_MODE)
+pub const PROTOCOL_VERSION: u8 = 6; // 5: modes (MSG_MODE, byte 47); 6: steering in volts
 const TELEMETRY_FRAME_LEN: usize = 1 + 48;
 
 /// Failsafe reason: control commands stopped arriving on Zenoh. The firmware treats
@@ -44,9 +45,9 @@ fn frame(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// A drive command, ready to write to the port (trailing 0x00 included).
-pub fn encode_drive(steering_deg: f32, speed_mps: f32, brake: f32) -> Vec<u8> {
+pub fn encode_drive(steering_v: f32, speed_mps: f32, brake: f32) -> Vec<u8> {
     let mut bytes = vec![MSG_DRIVE];
-    bytes.extend_from_slice(&steering_deg.to_le_bytes());
+    bytes.extend_from_slice(&steering_v.to_le_bytes());
     bytes.extend_from_slice(&speed_mps.to_le_bytes());
     bytes.extend_from_slice(&brake.to_le_bytes());
     frame(&bytes)
@@ -65,12 +66,13 @@ pub fn encode_mode(mode: u8) -> Vec<u8> {
 pub mod status {
     pub const STEER_SENSOR_OK: u16 = 0x0002;
     pub const FAULTS: u16 = 0x03C0; // steering/brake overtravel and no-progress, latched
+    pub const CLUTCHES_ENGAGED: u16 = 0x8000; // released only at power-up, until the first command
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Telemetry {
-    /// Positive left, unclamped.
-    pub steering_deg: f32,
+    /// Steering-sensor volts from straight ahead, positive left, unclamped.
+    pub steering_v: f32,
     /// Measured brake, fraction of full (0..1).
     pub brake: f32,
     /// Wheel speeds in rot/s (magnitude only): front-left, front-right, back-right, back-left.
@@ -102,7 +104,7 @@ pub fn decode_telemetry(encoded: &[u8]) -> Option<Telemetry> {
     }
     // offsets below are into the frame, one past the payload offsets in the README
     Some(Telemetry {
-        steering_deg: f32_at(&frame, 1),
+        steering_v: f32_at(&frame, 1),
         brake: f32_at(&frame, 5),
         wheel_rps: [
             f32_at(&frame, 9),
@@ -123,7 +125,7 @@ pub fn decode_telemetry(encoded: &[u8]) -> Option<Telemetry> {
 #[cfg(test)]
 pub fn encode_telemetry(t: &Telemetry) -> Vec<u8> {
     let mut bytes = vec![MSG_TELEMETRY];
-    for value in [t.steering_deg, t.brake] {
+    for value in [t.steering_v, t.brake] {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     for rps in t.wheel_rps {
@@ -148,7 +150,7 @@ mod tests {
 
     fn sample() -> Telemetry {
         Telemetry {
-            steering_deg: -12.5,
+            steering_v: -0.084,
             brake: 0.25,
             wheel_rps: [1.0, 2.0, 3.0, 4.0],
             speed_mps: 2.75,
