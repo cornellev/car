@@ -1,5 +1,7 @@
 #pragma once
 
+#include "chuds/mcp_transport.hpp"
+
 // green status LED, blinked while the firmware runs
 constexpr unsigned kStatusLed = 25;
 
@@ -23,9 +25,11 @@ constexpr unsigned kRpmRight = 9;
 constexpr unsigned kSteeringAdc = 26;
 
 // mcp251863 can-fd controller spi wiring, per the FAux_V1.1 schematic
-constexpr unsigned kSpiSck  = 18;
-constexpr unsigned kSpiMosi = 19;
-constexpr unsigned kSpiMiso = 16;
-constexpr unsigned kMcpCs   = 17;
-constexpr unsigned kMcpStby = 23;
-constexpr unsigned kMcpInt  = 20;
+constexpr chuds::McpPins kMcpPins{
+    .sck  = 18,
+    .mosi = 19,
+    .miso = 16,
+    .cs   = 17,
+    .stby = 23,
+    .nint = 20,
+};

@@ -21,8 +21,7 @@ using namespace chuds::front_aux;
 static_assert(kSteeringAdc >= 26 && kSteeringAdc <= 29);
 constexpr unsigned kSteeringChannel = kSteeringAdc - 26;
 
-constexpr std::uint32_t kPublishPeriodMs   = 100;
-constexpr std::uint32_t kBlinkHalfPeriodMs = 500;
+constexpr std::uint32_t kPublishPeriodMs = 100;
 // the leader must resend body state within this period or outputs fall back to their safe state
 constexpr std::uint32_t kCommandTimeoutMs = 1000;
 // a loop pass takes microseconds, so this only trips on a real hang, well inside the 1 s timeout
@@ -59,14 +58,7 @@ int main() {
     adc_init();
     adc_gpio_init(kSteeringAdc);
 
-    chuds::Bus<chuds::Mcp251863Transport> bus{chuds::Mcp251863Transport{{
-        .sck  = kSpiSck,
-        .mosi = kSpiMosi,
-        .miso = kSpiMiso,
-        .cs   = kMcpCs,
-        .stby = kMcpStby,
-        .nint = kMcpInt,
-    }}};
+    chuds::Bus<chuds::Mcp251863Transport> bus{chuds::Mcp251863Transport{kMcpPins}};
 
     if (!bus.ready()) {
         std::printf("can init failed\n");
@@ -78,7 +70,7 @@ int main() {
     // todo clear on a ratified resume command
     bool stopped{};
     cev::Interval pub{kPublishPeriodMs};
-    cev::StatusLed status{kStatusLed, kBlinkHalfPeriodMs};
+    cev::StatusLed status{kStatusLed};
     cev::Interval can_retry{5000};
     cev::CanHealth can_health;
     cev::RxLog rx_log{kNodeId};

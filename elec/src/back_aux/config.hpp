@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "chuds/mcp_transport.hpp"
+
 // status LED, blinked while the firmware runs
 constexpr unsigned kStatusLed = 25;
 
@@ -35,9 +37,11 @@ constexpr unsigned kRunningLed = 12;
 constexpr unsigned kBrakeAdc = 26;
 
 // mcp251863 can-fd controller spi wiring, per the BAux_V1.1 schematic
-constexpr unsigned kSpiSck  = 2;
-constexpr unsigned kSpiMosi = 3;
-constexpr unsigned kSpiMiso = 4;
-constexpr unsigned kMcpCs   = 5;
-constexpr unsigned kMcpStby = 6;
-constexpr unsigned kMcpInt  = 7;
+constexpr chuds::McpPins kMcpPins{
+    .sck  = 2,
+    .mosi = 3,
+    .miso = 4,
+    .cs   = 5,
+    .stby = 6,
+    .nint = 7,
+};

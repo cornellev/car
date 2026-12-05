@@ -12,12 +12,16 @@ namespace cev {
 // a StatusBlink command aimed at this node sets the period, a zero period is ignored
 class StatusLed {
    public:
-    StatusLed(unsigned pin, std::uint32_t half_period_ms) : blink_{half_period_ms} {
+    static constexpr std::uint32_t kDefaultHalfPeriodMs = 500;
+
+    explicit StatusLed(unsigned pin, std::uint32_t half_period_ms = kDefaultHalfPeriodMs)
+        : blink_{half_period_ms} {
         init(1U << pin);
     }
 
     template <class Pins>
-    StatusLed(const Pins& pins, std::uint32_t half_period_ms) : blink_{half_period_ms} {
+    explicit StatusLed(const Pins& pins, std::uint32_t half_period_ms = kDefaultHalfPeriodMs)
+        : blink_{half_period_ms} {
         std::uint32_t mask = 0;
         for (const unsigned pin : pins) {
             mask |= 1U << pin;

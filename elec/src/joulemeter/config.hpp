@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "chuds/mcp_transport.hpp"
 #include "pico/stdlib.h"
 
 // the pico's onboard LED, blinked while the firmware runs
@@ -29,9 +30,11 @@ constexpr float kCurrentVoltsPerAmp = 3.3f / 200.0f;
 constexpr std::uint32_t kReportPeriodMs = 500;
 
 // mcp251863 can-fd controller spi wiring, per the Joulemeter_V1.4 schematic
-constexpr unsigned kSpiSck  = 10;
-constexpr unsigned kSpiMosi = 11;
-constexpr unsigned kSpiMiso = 8;
-constexpr unsigned kMcpCs   = 9;
-constexpr unsigned kMcpStby = 12;
-constexpr unsigned kMcpInt  = 13;
+constexpr chuds::McpPins kMcpPins{
+    .sck  = 10,
+    .mosi = 11,
+    .miso = 8,
+    .cs   = 9,
+    .stby = 12,
+    .nint = 13,
+};
