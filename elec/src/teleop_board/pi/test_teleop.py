@@ -1,0 +1,62 @@
+import unittest
+
+import protocol
+from controls import Command
+from teleop import throttle_hold_reasons
+
+OK_STATUS = (protocol.STATUS_COMMAND_ACTIVE | protocol.STATUS_STEER_SENSOR_OK
+             | protocol.STATUS_BRAKE_SENSOR_OK)
+
+
+def telemetry(status):
+    return protocol.Telemetry(1, 0.0, 0.0, 0, 0, 0, 0, 0.0, status, 1.6, 0.372)
+
+
+class ThrottleHoldReasonsTest(unittest.TestCase):
+    def test_nothing_holding(self):
+        self.assertEqual(throttle_hold_reasons(Command(0, 1.0, 0), telemetry(OK_STATUS),
+                                               bench=False, link_lost=False), [])
+
+    def test_pi_reason_comes_first(self):
+        command = Command(0, 0.0, 0, throttle_hold="DISARMED: press Start/Options to arm")
+        reasons = throttle_hold_reasons(command, telemetry(OK_STATUS), False, False)
+        self.assertEqual(reasons, ["DISARMED: press Start/Options to arm"])
+
+    def test_vehicle_firmware_interlocks(self):
+        status = (protocol.STATUS_COMMAND_ACTIVE | protocol.STATUS_BRAKE_UNCALIBRATED
+                  | protocol.STATUS_STEER_SENSOR_OK)
+        reasons = throttle_hold_reasons(Command(0, 1.0, 0), telemetry(status), False, False)
+        self.assertTrue(any("brake sensor fault" in r for r in reasons))
+        self.assertTrue(any("brake not calibrated" in r for r in reasons))
+
+    def test_bench_skips_calibration_but_not_brake_stick(self):
+        status = (protocol.STATUS_COMMAND_ACTIVE | protocol.STATUS_BENCH_MODE
+                  | protocol.STATUS_BRAKE_UNCALIBRATED)
+        self.assertEqual(throttle_hold_reasons(Command(0, 1.0, 0), telemetry(status),
+                                               bench=True, link_lost=False), [])
+        reasons = throttle_hold_reasons(Command(0, 1.0, 0, bench_brake_percent=20.0),
+                                        telemetry(status), bench=True, link_lost=False)
+        self.assertTrue(any("brake stick" in r for r in reasons))
+
+    def test_link_lost_and_failsafe(self):
+        self.assertIn("link lost", throttle_hold_reasons(Command(0, 1.0, 0), None,
+                                                         False, True)[0])
+        self.assertIn("failsafe", throttle_hold_reasons(Command(0, 0, 0, failsafe=True),
+                                                        telemetry(OK_STATUS), False, False)[0])
+
+
+class SteerZeroReasonTest(unittest.TestCase):
+    def test_out_of_window_center_is_explained(self):
+        status = (protocol.STATUS_COMMAND_ACTIVE | protocol.STATUS_STEER_SENSOR_OK
+                  | protocol.STATUS_BRAKE_SENSOR_OK | protocol.STATUS_CLUTCHES_ENGAGED
+                  | protocol.STATUS_STEER_UNCALIBRATED)
+        t = protocol.Telemetry(1, 0.0, 0.0, 0, 0, 0, 0, 0.0, status, 0.6, 0.372)
+        reasons = throttle_hold_reasons(Command(0, 1.0, 0), t, False, False)
+        self.assertTrue(any("sensor wrap" in r for r in reasons))
+        ok = protocol.Telemetry(1, 0.0, 0.0, 0, 0, 0, 0, 0.0, status, 1.6, 0.372)
+        reasons = throttle_hold_reasons(Command(0, 1.0, 0), ok, False, False)
+        self.assertIn("steering not zeroed yet", reasons)
+
+
+if __name__ == "__main__":
+    unittest.main()
