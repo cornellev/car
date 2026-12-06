@@ -85,6 +85,8 @@ pub fn parse_config(text: &str) -> Result<Config, toml::de::Error> {
 pub fn config_problem(cfg: &Config) -> Option<&'static str> {
     if cfg.host.trim().is_empty() {
         Some("fixposition.toml host is empty")
+    } else if cfg.port == 0 {
+        Some("fixposition.toml port is 0")
     } else {
         None
     }
@@ -93,9 +95,11 @@ pub fn config_problem(cfg: &Config) -> Option<&'static str> {
 impl Odom {
     /// Fusion 2/3/4 is a running solution. `require_rtk` waits for a fixed fix.
     pub fn usable(&self, require_rtk: bool) -> bool {
-        let fused = matches!(self.fusion, 2 | 3 | 4);
+        let [w, x, y, z] = self.quat;
+        let valid_quat = w * w + x * x + y * y + z * z >= 1e-6;
+        let fused = matches!(self.fusion, 2..=4);
         let rtk = !require_rtk || self.gnss1 == 8 || self.gnss2 == 8;
-        fused && rtk
+        valid_quat && fused && rtk
     }
 }
 
@@ -139,22 +143,30 @@ fn parse_odom(fields: &[&str]) -> Result<Sentence, ParseError> {
     if fields.len() < 25 {
         return Err(ParseError::Malformed);
     }
-    let mut nums = [None; 20];
-    for (i, slot) in nums.iter_mut().enumerate() {
+    // Only require pos, quat, vel, rot, and fusion_status. Unused fields (acc,
+    // imu_bias_status) or an absent second antenna (gnss2) may be empty.
+    let mut core = [None; 13];
+    for (i, slot) in core.iter_mut().enumerate() {
         *slot = number(fields[5 + i])?;
     }
-    if nums.iter().any(Option::is_none) {
+    let fusion = number(fields[21])?;
+    let gnss1 = number(fields[23])?.unwrap_or(0.0);
+    let gnss2 = number(fields[24])?.unwrap_or(0.0);
+    let Some(fusion) = fusion else {
+        return Ok(Sentence::NotReady);
+    };
+    if core.iter().any(Option::is_none) {
         return Ok(Sentence::NotReady);
     }
-    let n = |i: usize| nums[i].unwrap();
+    let n = |i: usize| core[i].unwrap();
     Ok(Sentence::Odom(Odom {
         pos: [n(0), n(1), n(2)],
         quat: [n(3), n(4), n(5), n(6)],
         vel: [n(7), n(8), n(9)],
         rot: [n(10), n(11), n(12)],
-        fusion: n(16) as i32,
-        gnss1: n(18) as i32,
-        gnss2: n(19) as i32,
+        fusion: fusion as i32,
+        gnss1: gnss1 as i32,
+        gnss2: gnss2 as i32,
     }))
 }
 
@@ -183,8 +195,9 @@ fn number(field: &str) -> Result<Option<f64>, ParseError> {
     }
 }
 
-/// Complete lines in `buf`, leaving a trailing partial line. Drops a partial
-/// line that grows without a newline.
+/// Complete lines in `buf`, leaving a trailing partial line. Slices from the
+/// last `$` so binary frames sharing TCP0 do not corrupt a `$FP` line. Drops a
+/// partial line that grows without a newline.
 pub fn lines_from(buf: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
     buf.extend_from_slice(chunk);
     let mut lines = Vec::new();
@@ -194,8 +207,10 @@ pub fn lines_from(buf: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
         if end > 0 && raw[end - 1] == b'\r' {
             end -= 1;
         }
-        if let Ok(text) = String::from_utf8(raw[..end].to_vec()) {
-            lines.push(text);
+        let slice = &raw[..end];
+        let start = slice.iter().rposition(|byte| *byte == b'$').unwrap_or(0);
+        if let Ok(text) = std::str::from_utf8(&slice[start..]) {
+            lines.push(text.to_string());
         }
     }
     if buf.len() > MAX_PARTIAL {
@@ -206,11 +221,13 @@ pub fn lines_from(buf: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
 
 pub fn enu_yaw(quat: [f64; 4]) -> f64 {
     let [w, x, y, z] = quat;
-    (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z))
+    (2.0 * (w * z + x * y)).atan2(w * w + x * x - y * y - z * z)
 }
 
+/// Wrap into `(-pi, pi]` to match `cev.interfaces.v1.Pose2`.
 pub fn wrap_pi(angle: f64) -> f64 {
-    (angle + PI).rem_euclid(2.0 * PI) - PI
+    let wrapped = (angle + PI).rem_euclid(2.0 * PI) - PI;
+    if wrapped <= -PI { PI } else { wrapped }
 }
 
 /// Rear axle in ENU. `yaw_deg` is sensor +X counterclockwise from vehicle +X.
@@ -369,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_bad_checksum_and_empty_pose_fields() {
+    fn rejects_a_bad_checksum_and_handles_optional_or_empty_fields() {
         let mut bad = ODOM.to_string();
         bad.pop();
         bad.push('0');
@@ -379,10 +396,18 @@ mod tests {
         assert_eq!(parse_line(&empty).unwrap(), Sentence::NotReady);
         let empty_llh = with_cs("FP,LLH,1,2180,1.0,,,");
         assert_eq!(parse_line(&empty_llh).unwrap(), Sentence::NotReady);
+
+        // Single-antenna / empty acc and imu_bias_status still parse cleanly.
+        let single_gnss = with_cs("FP,ODOMENU,1,2180,1.0,1,2,3,1,0,0,0,0,0,0,0,0,0,,,,4,,8,,");
+        let Sentence::Odom(odom) = parse_line(&single_gnss).unwrap() else {
+            panic!("single antenna odom");
+        };
+        assert_eq!((odom.gnss1, odom.gnss2), (8, 0));
+        assert!(odom.usable(true));
     }
 
     #[test]
-    fn fusion_and_rtk_gate() {
+    fn fusion_rtk_and_zero_quaternion_gate() {
         let mut odom = facing(0.0, [0.0; 3], [0.0; 3], 0.0);
         for fusion in [2, 3, 4] {
             odom.fusion = fusion;
@@ -397,6 +422,8 @@ mod tests {
         assert!(!odom.usable(true));
         odom.gnss2 = 8;
         assert!(odom.usable(true));
+        odom.quat = [0.0; 4];
+        assert!(!odom.usable(false));
     }
 
     #[test]
@@ -426,6 +453,8 @@ mod tests {
         assert!((axle.y - 4.5).abs() < 1e-9, "{}", axle.y);
         assert!(axle.heading.abs() < 1e-9, "{}", axle.heading);
         assert!((axle.speed_mps - 2.1).abs() < 1e-9, "{}", axle.speed_mps);
+        assert_eq!(wrap_pi(PI), PI);
+        assert_eq!(wrap_pi(-PI), PI);
     }
 
     #[test]
@@ -477,9 +506,9 @@ mod tests {
     }
 
     #[test]
-    fn lines_split_across_chunks_and_a_stuck_buffer_is_dropped() {
+    fn lines_split_across_chunks_skip_leading_binary_and_drop_stuck_buffers() {
         let mut buf = Vec::new();
-        assert!(lines_from(&mut buf, b"$FP,LLH").is_empty());
+        assert!(lines_from(&mut buf, b"\xff\xfe$FP,LLH").is_empty());
         let lines = lines_from(&mut buf, b"*00\r\nnext");
         assert_eq!(lines, vec!["$FP,LLH*00".to_string()]);
         assert_eq!(buf, b"next");
@@ -489,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_host_is_rejected_and_defaults_match_the_car_file() {
+    fn empty_host_and_zero_port_are_rejected_and_defaults_match() {
         let cfg = parse_config("host = \"10.0.0.5\"\n").unwrap();
         assert_eq!(cfg.port, 21000);
         assert!(!cfg.require_rtk);
@@ -497,6 +526,8 @@ mod tests {
         assert!(config_problem(&cfg).is_none());
         let blank = parse_config("host = \"\"\n").unwrap();
         assert!(config_problem(&blank).is_some());
+        let zero_port = parse_config("host = \"10.0.0.5\"\nport = 0\n").unwrap();
+        assert!(config_problem(&zero_port).is_some());
         assert!(parse_config("host = \"a\"\nextra = 1\n").is_err());
     }
 }

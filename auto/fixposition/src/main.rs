@@ -20,6 +20,21 @@ struct Steer {
     at: Instant,
 }
 
+struct Node<'a> {
+    cfg: Config,
+    mount: cev_config::FixpositionMount,
+    lidar: cev_config::LidarMount,
+    pose_pub: zenoh::pubsub::Publisher<'a>,
+    state_pub: zenoh::pubsub::Publisher<'a>,
+    world_pub: zenoh::pubsub::Publisher<'a>,
+    gps_pub: zenoh::pubsub::Publisher<'a>,
+    steering: Arc<Mutex<Option<Steer>>>,
+    // shortcut: origin latches for this process. A sensor reboot that resets ENU0 jumps the pose; restart the node.
+    origin: Option<(f64, f64)>,
+    announced_gap: bool,
+    last_status: Option<(i32, i32, i32)>,
+}
+
 fn die(message: &str) -> ! {
     eprintln!("fixposition: {message}");
     std::process::exit(1);
@@ -61,10 +76,107 @@ fn load() -> (Config, cev_config::FixpositionMount, cev_config::LidarMount) {
     (cfg, mount, hardware.lidar)
 }
 
-fn steer_now(steering: &Mutex<Option<Steer>>) -> f64 {
-    match *steering.lock().unwrap() {
-        Some(steer) if steer.at.elapsed() < STEER_TIMEOUT => steer.angle,
-        _ => 0.0,
+impl Node<'_> {
+    fn steer_now(&self) -> f64 {
+        match *self.steering.lock().unwrap() {
+            Some(steer) if steer.at.elapsed() < STEER_TIMEOUT => steer.angle,
+            _ => 0.0,
+        }
+    }
+
+    async fn session_once(&mut self, addr: &str) -> Result<()> {
+        let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+            .await
+            .context("connect timed out")??;
+        stream.set_nodelay(true).ok();
+        let keepalive = TcpKeepalive::new()
+            .with_time(Duration::from_secs(2))
+            .with_interval(Duration::from_secs(1));
+        SockRef::from(&stream)
+            .set_tcp_keepalive(&keepalive)
+            .context("tcp keepalive")?;
+        eprintln!("fixposition: connected to {addr}");
+
+        let mut stream = stream;
+        let mut chunk = [0u8; 2048];
+        let mut acc = Vec::new();
+        let mut last_rx = tokio::time::Instant::now();
+        loop {
+            let idle = tokio::time::sleep_until(last_rx + READ_IDLE);
+            tokio::select! {
+                read = stream.read(&mut chunk) => {
+                    let n = read.context("read")?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    last_rx = tokio::time::Instant::now();
+                    for line in fixposition::lines_from(&mut acc, &chunk[..n]) {
+                        self.publish_line(&line).await?;
+                    }
+                }
+                _ = idle => {
+                    anyhow::bail!("read timed out");
+                }
+            }
+        }
+    }
+
+    async fn publish_line(&mut self, line: &str) -> Result<()> {
+        match fixposition::parse_line(line) {
+            Ok(Sentence::Odom(odom)) => {
+                let status = (odom.fusion, odom.gnss1, odom.gnss2);
+                if self.last_status != Some(status) {
+                    eprintln!(
+                        "fixposition: fusion {} gnss {} {}",
+                        odom.fusion, odom.gnss1, odom.gnss2
+                    );
+                    self.last_status = Some(status);
+                }
+                if !odom.usable(self.cfg.require_rtk) {
+                    return Ok(());
+                }
+                self.announced_gap = false;
+                let mut axle: Axle = fixposition::rear_axle(&odom, &self.mount);
+                fixposition::apply_origin(&mut axle, &mut self.origin, self.cfg.zero_origin);
+                let stamp = stamp_ns();
+                let steer = self.steer_now();
+                ze(
+                    self.pose_pub
+                        .put(fixposition::encode_pose(&axle, stamp))
+                        .await,
+                    "publish pose",
+                )?;
+                ze(
+                    self.state_pub
+                        .put(fixposition::encode_state(&axle, steer, stamp))
+                        .await,
+                    "publish state",
+                )?;
+                ze(
+                    self.world_pub
+                        .put(fixposition::encode_pose_world(&axle, &self.lidar, stamp))
+                        .await,
+                    "publish pose_world",
+                )?;
+            }
+            Ok(Sentence::Llh(llh)) => {
+                ze(
+                    self.gps_pub
+                        .put(fixposition::encode_gps(&llh, stamp_ns()))
+                        .await,
+                    "publish gps",
+                )?;
+            }
+            Ok(Sentence::NotReady) => {
+                if !self.announced_gap {
+                    eprintln!("fixposition: fusion output is not ready");
+                    self.announced_gap = true;
+                }
+            }
+            Ok(Sentence::Other) => {}
+            Err(err) => eprintln!("fixposition: {err}"),
+        }
+        Ok(())
     }
 }
 
@@ -126,148 +238,24 @@ async fn main() -> Result<()> {
     }
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    // shortcut: origin latches for this process. A sensor reboot that resets ENU0 jumps the pose; restart the node.
-    let mut origin = None;
-    let mut announced_gap = false;
-    let mut last_fusion = None;
+    let mut node = Node {
+        cfg,
+        mount,
+        lidar,
+        pose_pub,
+        state_pub,
+        world_pub,
+        gps_pub,
+        steering,
+        origin: None,
+        announced_gap: false,
+        last_status: None,
+    };
     loop {
-        match session_once(
-            &addr,
-            &cfg,
-            &mount,
-            &lidar,
-            &pose_pub,
-            &state_pub,
-            &world_pub,
-            &gps_pub,
-            &steering,
-            &mut origin,
-            &mut announced_gap,
-            &mut last_fusion,
-        )
-        .await
-        {
+        match node.session_once(&addr).await {
             Ok(()) => eprintln!("fixposition: connection closed"),
             Err(err) => eprintln!("fixposition: {err:#}"),
         }
         tokio::time::sleep(RETRY).await;
     }
-}
-
-async fn session_once(
-    addr: &str,
-    cfg: &Config,
-    mount: &cev_config::FixpositionMount,
-    lidar: &cev_config::LidarMount,
-    pose_pub: &zenoh::pubsub::Publisher<'_>,
-    state_pub: &zenoh::pubsub::Publisher<'_>,
-    world_pub: &zenoh::pubsub::Publisher<'_>,
-    gps_pub: &zenoh::pubsub::Publisher<'_>,
-    steering: &Mutex<Option<Steer>>,
-    origin: &mut Option<(f64, f64)>,
-    announced_gap: &mut bool,
-    last_fusion: &mut Option<i32>,
-) -> Result<()> {
-    let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
-        .await
-        .context("connect timed out")??;
-    stream.set_nodelay(true).ok();
-    let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(2))
-        .with_interval(Duration::from_secs(1));
-    SockRef::from(&stream)
-        .set_tcp_keepalive(&keepalive)
-        .context("tcp keepalive")?;
-    eprintln!("fixposition: connected to {addr}");
-
-    let mut stream = stream;
-    let mut chunk = [0u8; 2048];
-    let mut acc = Vec::new();
-    let mut last_rx = tokio::time::Instant::now();
-    loop {
-        let idle = tokio::time::sleep_until(last_rx + READ_IDLE);
-        tokio::select! {
-            read = stream.read(&mut chunk) => {
-                let n = read.context("read")?;
-                if n == 0 {
-                    return Ok(());
-                }
-                last_rx = tokio::time::Instant::now();
-                for line in fixposition::lines_from(&mut acc, &chunk[..n]) {
-                    publish_line(
-                        &line, cfg, mount, lidar, pose_pub, state_pub, world_pub, gps_pub,
-                        steering, origin, announced_gap, last_fusion,
-                    ).await?;
-                }
-            }
-            _ = idle => {
-                anyhow::bail!("read timed out");
-            }
-        }
-    }
-}
-
-async fn publish_line(
-    line: &str,
-    cfg: &Config,
-    mount: &cev_config::FixpositionMount,
-    lidar: &cev_config::LidarMount,
-    pose_pub: &zenoh::pubsub::Publisher<'_>,
-    state_pub: &zenoh::pubsub::Publisher<'_>,
-    world_pub: &zenoh::pubsub::Publisher<'_>,
-    gps_pub: &zenoh::pubsub::Publisher<'_>,
-    steering: &Mutex<Option<Steer>>,
-    origin: &mut Option<(f64, f64)>,
-    announced_gap: &mut bool,
-    last_fusion: &mut Option<i32>,
-) -> Result<()> {
-    match fixposition::parse_line(line) {
-        Ok(Sentence::Odom(odom)) => {
-            if *last_fusion != Some(odom.fusion) {
-                eprintln!(
-                    "fixposition: fusion {} gnss {} {}",
-                    odom.fusion, odom.gnss1, odom.gnss2
-                );
-                *last_fusion = Some(odom.fusion);
-            }
-            if !odom.usable(cfg.require_rtk) {
-                return Ok(());
-            }
-            let mut axle: Axle = fixposition::rear_axle(&odom, mount);
-            fixposition::apply_origin(&mut axle, origin, cfg.zero_origin);
-            let stamp = stamp_ns();
-            let steer = steer_now(steering);
-            ze(
-                pose_pub.put(fixposition::encode_pose(&axle, stamp)).await,
-                "publish pose",
-            )?;
-            ze(
-                state_pub
-                    .put(fixposition::encode_state(&axle, steer, stamp))
-                    .await,
-                "publish state",
-            )?;
-            ze(
-                world_pub
-                    .put(fixposition::encode_pose_world(&axle, lidar, stamp))
-                    .await,
-                "publish pose_world",
-            )?;
-        }
-        Ok(Sentence::Llh(llh)) => {
-            ze(
-                gps_pub.put(fixposition::encode_gps(&llh, stamp_ns())).await,
-                "publish gps",
-            )?;
-        }
-        Ok(Sentence::NotReady) => {
-            if !*announced_gap {
-                eprintln!("fixposition: fusion output is not ready");
-                *announced_gap = true;
-            }
-        }
-        Ok(Sentence::Other) => {}
-        Err(err) => eprintln!("fixposition: {err}"),
-    }
-    Ok(())
 }
