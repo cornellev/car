@@ -108,6 +108,10 @@ fn seed_from_pose(bytes: &[u8]) -> Option<Pose> {
     })
 }
 
+fn publishes_pose_world(compare: bool) -> bool {
+    !compare
+}
+
 fn normalize_angle(angle: f64) -> f64 {
     (angle + PI).rem_euclid(2.0 * PI) - PI
 }
@@ -201,7 +205,12 @@ async fn main() -> zenoh::Result<()> {
     let pose_pub = if compare { None } else { Some(session.declare_publisher(POSE).await?) };
     let state_pub = if compare { None } else { Some(session.declare_publisher(STATE).await?) };
     let estimate = if compare { Some(session.declare_publisher(ESTIMATE).await?) } else { None };
-    let world = session.declare_publisher(POSE_WORLD).await?;
+    // --compare shadows another pose source. That source owns pose_world.
+    let world = if publishes_pose_world(compare) {
+        Some(session.declare_publisher(POSE_WORLD).await?)
+    } else {
+        None
+    };
 
     let mut sensors = Sensors::default();
     let mut pose = Pose::default();
@@ -272,7 +281,9 @@ async fn main() -> zenoh::Result<()> {
                 if let Some(publisher) = &estimate {
                     publisher.put(body).await?;
                 }
-                world.put(encode_pose_world(&pose, stamp)).await?;
+                if let Some(publisher) = &world {
+                    publisher.put(encode_pose_world(&pose, stamp)).await?;
+                }
             }
         }
     }
@@ -292,6 +303,12 @@ mod tests {
             z_m: None,
         }
         .encode_to_vec()
+    }
+
+    #[test]
+    fn compare_does_not_own_pose_world() {
+        assert!(!publishes_pose_world(true));
+        assert!(publishes_pose_world(false));
     }
 
     #[test]
