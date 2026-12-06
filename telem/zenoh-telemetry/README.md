@@ -208,10 +208,10 @@ python -m pytest src/py_pubsub/test -q
 
 ## Bag recording
 
-Start the optional API alongside the telemetry services:
+The bag API starts with the default Compose services:
 
 ```bash
-docker compose --profile bag up -d --build
+docker compose up -d --build
 ```
 
 `POST /bag/start` attaches to `/dev/shm/sensor_shm` and starts sampling snapshots

@@ -40,7 +40,6 @@ services:
     restart: unless-stopped
 
   rosbag-api:
-    profiles: [bag]
     build:
       context: .
       dockerfile: docker/Dockerfile.api
