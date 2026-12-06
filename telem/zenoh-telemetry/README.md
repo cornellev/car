@@ -1,4 +1,4 @@
-# tailscale-ros-telemetry
+# Zenoh-telemetry
 
 Read host shared-memory telemetry and publish it as JSON over Zenoh and Tailscale.
 The live publisher, subscribers, demos, and latency reporter run without ROS.
