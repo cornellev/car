@@ -183,7 +183,7 @@ A bodge wire is a wire soldered on by hand to fix a board.
 - **Joulemeter_V1.4:** the CAN chip's 5 V supply isn't connected to the output of the board's
   48 V to 5 V converter (its buck), so CAN needs a
   bodge wire from a `Buck_Out` pad (C27.1, C28.1, C29.1, or D6 pad 2) to C4 pad 1. The current
-  scale in `config.hpp` is a placeholder until the shunt value is known.
+  scale in `config.hpp` assumes the PDR's 1 mOhm shunt, with its zero from one point on the car.
 
 ### front_aux CAN start-up
 

@@ -20,11 +20,11 @@ constexpr float kAdcCountsMax = 4095.0f;
 // r13 115k over r14 5k per the Joulemeter_V1.4 bom, full scale 79.2 v
 constexpr float kVoltageDividerRatio = (115'000.0f + 5'000.0f) / 5'000.0f;
 
-// current from the low-side shunt drop through an amp stage, 0-200 a unidirectional
-// i = (v_adc - kCurrentZeroVolts) / kCurrentVoltsPerAmp
-// volts_per_amp = shunt_ohms * amp_gain, placeholder until hardware is set
-constexpr float kCurrentZeroVolts   = 0.0f;
-constexpr float kCurrentVoltsPerAmp = 3.3f / 200.0f;
+// i = (v_adc - kCurrentZeroVolts) / kCurrentVoltsPerAmp, ina293 x1 at 20 v/v
+// 1 mohm shunt per the Joulemeter V1.4 PDR, so 20 mv/a and 165 a full scale
+// zero from one point on the car, 2026-12-06: supply 1.33 a, adc 36.8 mv
+constexpr float kCurrentZeroVolts   = 0.0102f;
+constexpr float kCurrentVoltsPerAmp = 0.001f * 20.0f;
 
 // how often to report period averages and the running total over can
 constexpr std::uint32_t kReportPeriodMs = 500;
