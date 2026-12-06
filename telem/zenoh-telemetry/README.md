@@ -2,7 +2,7 @@
 
 Read host shared-memory telemetry and publish it as JSON over Zenoh and Tailscale.
 The live publisher, subscribers, demos, and latency reporter run without ROS.
-ROS bag recording is retained as legacy tooling and has **not** been migrated.
+The optional bag API records shared-memory snapshots as JSON-encoded MCAP files.
 
 ## Data interface
 
@@ -50,8 +50,7 @@ cp .env.example .env
 | `TS_CLIENT_ID` | required | Tailscale OAuth client ID |
 | `TS_CLIENT_SECRET` | required | Tailscale OAuth client secret |
 | `ZENOH_CONNECT` | `tcp/127.0.0.1:7447` | Router endpoint; comma-separated endpoints are also supported |
-| `ROS_DOMAIN_ID` | `14` | Legacy bag tooling only |
-| `ROSBAG_API_PORT` | `8080` | Legacy bag HTTP API only |
+| `ROSBAG_API_PORT` | `8080` | Bag recording HTTP API port |
 
 Start the host sensor writer as before. It owns `/dev/shm/sensor_shm`; the
 publisher only reads it and retries attaching if the writer has not started.
@@ -207,14 +206,22 @@ needed:
 python -m pytest src/py_pubsub/test -q
 ```
 
-## Deferred bag recording
+## Bag recording
 
-`rosbag`, `rosbag-api`, and the old DDS `discovery-server` are kept behind the
-`bag` profile. Their ROS recording/control behavior remains in place, including
-`POST /bag/start`, `POST /bag/stop`, `GET /bag/status`, and `GET /healthz`.
-They do **not** receive the new Zenoh stream, and `/bag/start` does not imply that
-Zenoh telemetry is being recorded. No ROS-to-Zenoh bridge or new recording format
-is included in this migration.
+Start the optional API alongside the telemetry services:
 
-The legacy ROS Dockerfile, SUPER_CLIENT XML, bag storage paths, and API are kept
-for that follow-up work. `nix develop .#rosbag` retains the legacy ROS shell.
+```bash
+docker compose --profile bag up -d --build
+```
+
+`POST /bag/start` attaches to `/dev/shm/sensor_shm` and starts sampling snapshots
+at 50 Hz. Each recording is a JSON-encoded MCAP file in `bags/` in this
+directory, with the telemetry payload on the `/spi_data` channel. The output
+matches the live publisher's JSON shape, including `_t_publish_ns`.
+`POST /bag/stop` finalizes the MCAP file. `GET /bag/status` reports the current
+recording state and output file. Starting a recording before the shared-memory
+writer is available returns HTTP 503; start the writer first.
+
+The API is available on the configured tailnet at
+`http://<device-tailscale-ip>:${ROSBAG_API_PORT:-8080}`. Keep the `bags/` output
+local; it is generated recording data.

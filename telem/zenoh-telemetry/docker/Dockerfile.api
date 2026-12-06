@@ -6,8 +6,10 @@ COPY api/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY api /app
+COPY --from=shm read_shm.py /opt/shm/read_shm.py
 
 ENV API_PORT=8080
+ENV PYTHONPATH=/opt/shm
 EXPOSE 8080
 
 CMD ["sh", "-c", "uvicorn server:app --host 0.0.0.0 --port ${API_PORT:-8080}"]
