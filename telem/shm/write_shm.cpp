@@ -197,10 +197,11 @@ class MasterShm {
             }
             auto now = steady_clock::now();
             if (now >= next_log) {
-                std::fprintf(stderr,
-                             "CAN totals: front_aux=%" PRIu64 " back_aux=%" PRIu64
-                             " joulemeter=%" PRIu64 " ignored=%" PRIu64 " errors=%u\n",
-                             front_rx_, back_rx_, power_rx_, ignored_rx_, cache_.errcount);
+                std::fprintf(
+                    stderr,
+                    "CAN totals: front_aux=%" PRIu64 " back_aux=%" PRIu64 " teensy=%" PRIu64
+                    " joulemeter=%" PRIu64 " ignored=%" PRIu64 " errors=%u\n",
+                    front_rx_, back_rx_, teensy_rx_, power_rx_, ignored_rx_, cache_.errcount);
                 next_log = now + seconds(1);
             }
             if (now >= next) {
@@ -222,7 +223,7 @@ class MasterShm {
     chuds::Bus<chuds::SocketCanTransport> bus_;
     SensorSnapshot cache_{};
     bool log_rx_ = !std::getenv("SHM_LOG_RX") || std::strcmp(std::getenv("SHM_LOG_RX"), "0") != 0;
-    std::uint64_t front_rx_{}, back_rx_{}, power_rx_{}, ignored_rx_{};
+    std::uint64_t front_rx_{}, back_rx_{}, teensy_rx_{}, power_rx_{}, ignored_rx_{};
     bool ok_{false};
     int shm_fd_{-1};
     SharedBlock* shm_{nullptr};
@@ -245,6 +246,18 @@ class MasterShm {
             ++back_rx_;
             cache_.rpm_snap_back = {t->ts, static_cast<float>(t->rpm_left),
                                     static_cast<float>(t->rpm_right)};
+            cache_.steering_snap.brake_pressure =
+                t->brake <= 4095 ? static_cast<float>(t->brake) * brake_scale_ + brake_offset_
+                                 : NANF;
+        } else if (auto t = chuds::catalog_body<chuds::teensy::Telemetry>(m)) {
+            // rpm1 and rpm2 are the back wheels, which side is which is unconfirmed
+            ++teensy_rx_;
+            cache_.rpm_snap_back    = {t->ts, static_cast<float>(t->rpm1),
+                                       static_cast<float>(t->rpm2)};
+            cache_.steering_snap.ts = t->ts;
+            cache_.steering_snap.turn_angle =
+                t->steering <= 4095 ? static_cast<float>(t->steering) * steer_scale_ + steer_offset_
+                                    : NANF;
             cache_.steering_snap.brake_pressure =
                 t->brake <= 4095 ? static_cast<float>(t->brake) * brake_scale_ + brake_offset_
                                  : NANF;

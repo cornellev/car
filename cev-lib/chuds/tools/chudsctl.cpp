@@ -52,10 +52,11 @@ bool set_output(chuds::BodyState& s, std::string_view name) {
 }
 
 // node ids by command-line name
-constexpr std::array<NamedValue, 4> kNodes = {{
+constexpr std::array<NamedValue, 5> kNodes = {{
     {"front_aux", chuds::front_aux::kNodeId},
     {"back_aux", chuds::back_aux::kNodeId},
     {"joulemeter", chuds::joulemeter::kNodeId},
+    {"teensy", chuds::teensy::kNodeId},
     {"devboard", chuds::devboard::kNodeId},
 }};
 
@@ -72,7 +73,7 @@ void usage(const char* prog) {
                  "  body [outputs...]    hold a body state until ctrl-c\n"
                  "                       outputs: headlights left right hazards horn wiper\n"
                  "  blink NODE MS        set a node's status LED blink half-period\n"
-                 "                       nodes: front_aux back_aux joulemeter devboard all\n"
+                 "                       nodes: front_aux back_aux joulemeter teensy devboard all\n"
                  "  stop [SEVERITY]      send a STOP, 0 (default) is the most severe\n"
                  "                       boards latch it until they reset\n"
                  "\n"
@@ -160,8 +161,9 @@ int run_blink(Bus& bus, std::string_view node_name, std::string_view arg) {
     if (node_name != "all") {
         const auto* const it = std::ranges::find(kNodes, node_name, &NamedValue::name);
         if (it == kNodes.end()) {
-            std::fprintf(stderr,
-                         "blink node must be front_aux, back_aux, joulemeter, devboard, or all\n");
+            std::fprintf(
+                stderr,
+                "blink node must be front_aux, back_aux, joulemeter, teensy, devboard, or all\n");
             return 2;
         }
         nodes = {it, 1};

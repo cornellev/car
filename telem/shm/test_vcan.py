@@ -94,6 +94,15 @@ def main():
             assert updated['power'] == power['power']
             assert updated['rpm_back'] == back['rpm_back']
             assert updated['seq'] % 2 == 0
+            send(0x250, struct.pack('<IHHHH', 777, 210, 330, 1200, 600))
+            teensy = wait_for(lambda s: s['rpm_back']['rpm_left'] == 210)
+            assert teensy['rpm_back']['ts'] == 777
+            assert teensy['rpm_back']['rpm_right'] == 330
+            assert teensy['steering']['ts'] == 777
+            assert teensy['steering']['turn_angle'] == 20
+            assert teensy['steering']['brake_pressure'] == 140
+            assert teensy['rpm_front'] == updated['rpm_front']
+            assert teensy['power'] == power['power']
             print('PASS: Python layout, conversions, independent node caches and timestamps')
         finally:
             if reader:

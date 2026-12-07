@@ -88,6 +88,15 @@ TEST_CASE("format_message prints both aux boards' telemetry") {
     CHECK(std::string_view(line.data()) == "back_aux rpm 7/8 brake 900 at 4294967000 us");
 }
 
+TEST_CASE("format_message prints the teensy's telemetry") {
+    const auto m = make_message(teensy::Telemetry{4'294'967'000U, 12, 13, 2048, 900});
+    REQUIRE(m.has_value());
+    std::array<char, 96> line{};
+    format_message(*m, line);
+    CHECK(std::string_view(line.data()) ==
+          "teensy rpm 12/13 steering 2048 brake 900 at 4294967000 us");
+}
+
 TEST_CASE("format_message does not print a telemetry frame on 0x08 as a body state") {
     const Message m{.band = Band::Telemetry, .subaddress = 0x08, .body_len = 1};
     std::array<char, 96> line{};
@@ -111,4 +120,5 @@ TEST_CASE("telemetry timestamps survive CAN-FD encode and decode") {
     check(front_aux::Telemetry{4'294'967'000U, 60, 120, 2048});
     check(back_aux::Telemetry{4'294'967'000U, 60, 120, 900});
     check(joulemeter::Telemetry{4'294'967'000U, 48.0f, 3.0f, 144.0f, 812.0f});
+    check(teensy::Telemetry{4'294'967'000U, 60, 120, 2048, 900});
 }

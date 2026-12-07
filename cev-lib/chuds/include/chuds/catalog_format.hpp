@@ -39,6 +39,11 @@ inline int format_message(const Message& m, std::span<char> out) {
                              "joulemeter %.2f V %.2f A %.1f W %.1f J at %" PRIu32 " us", b->voltage,
                              b->current, b->power, b->energy, b->ts);
     }
+    if (const auto b = catalog_body<teensy::Telemetry>(m)) {
+        return std::snprintf(out.data(), out.size(),
+                             "teensy rpm %d/%d steering %d brake %d at %" PRIu32 " us", b->rpm1,
+                             b->rpm2, b->steering, b->brake, b->ts);
+    }
     // not in the catalog, or its frame length does not match
     return std::snprintf(out.data(), out.size(), "band %d subaddress 0x%02x, %d body bytes",
                          std::to_underlying(m.band), m.subaddress, m.body_len);

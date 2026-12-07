@@ -119,6 +119,26 @@ static_assert(sizeof(Telemetry) == 20);
 
 }  // namespace chuds::joulemeter
 
+namespace chuds::teensy {
+
+// this node's id: telemetry source
+constexpr std::uint8_t kNodeId = 0x50;
+
+// telemetry body, published once per cycle
+struct Telemetry {
+    // can id 0x250
+    static constexpr CanId kId = node_id(Band::Telemetry, kNodeId, 0);
+
+    std::uint32_t ts{};        // local microseconds since boot, wraps at 2^32; not synchronized
+    std::uint16_t rpm1{};      // whole wheel RPM, rounded to nearest
+    std::uint16_t rpm2{};      // whole wheel RPM, rounded to nearest
+    std::uint16_t steering{};  // raw adc, 0-4095
+    std::uint16_t brake{};     // raw adc, 0-4095
+};
+static_assert(sizeof(Telemetry) == 12);
+
+}  // namespace chuds::teensy
+
 namespace chuds::devboard {
 
 // this node's id: command target, shared by every dev board running the bridge
@@ -145,12 +165,13 @@ template <class... Ts>
 struct TypeList {};
 
 // the nodes that own a block of Telemetry and Status ids, 0xNM for node N's message M
-inline constexpr std::array kNodes{front_aux::kNodeId, back_aux::kNodeId, joulemeter::kNodeId};
+inline constexpr std::array kNodes{front_aux::kNodeId, back_aux::kNodeId, joulemeter::kNodeId,
+                                   teensy::kNodeId};
 
 // every struct above that owns an id, add new ones here
 // STOP is not listed because its id varies with severity
 using AllMessages = TypeList<BodyState, front_aux::Telemetry, back_aux::Telemetry,
-                             joulemeter::Telemetry, StatusBlink>;
+                             joulemeter::Telemetry, teensy::Telemetry, StatusBlink>;
 
 namespace detail {
 
